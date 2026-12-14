@@ -849,7 +849,7 @@ public:
         this->declare_parameter<string>("map_file_path", "");
         this->declare_parameter<string>("common.lid_topic", "/livox/lidar");
         this->declare_parameter<string>("common.imu_topic", "/livox/imu");
-        this->declare_parameter<int>("common.imu_queue_depth", 10);
+        this->declare_parameter<int>("common.imu_queue_depth", 200);  // 10 では 1 倍速の bag 再生で IMU を 4〜9 個取りこぼした
         this->declare_parameter<bool>("common.time_sync_en", false);
         this->declare_parameter<double>("common.time_offset_lidar_to_imu", 0.0);
         this->declare_parameter<double>("filter_size_corner", 0.5);
@@ -1001,8 +1001,8 @@ public:
             rclcpp::QoS lidar_qos = (p_pre->lidar_type == MID360) ? rclcpp::QoS(20) : rclcpp::SensorDataQoS();
             sub_pcl_pc_ = this->create_subscription<sensor_msgs::msg::PointCloud2>(lid_topic, lidar_qos, standard_pcl_cbk, lidar_sub_opt);
         }
-        int imu_queue_depth = 10;
-        this->get_parameter_or<int>("common.imu_queue_depth", imu_queue_depth, 10);
+        int imu_queue_depth = 200;
+        this->get_parameter_or<int>("common.imu_queue_depth", imu_queue_depth, 200);
         RCLCPP_INFO(this->get_logger(), "imu queue depth: %d", imu_queue_depth);
         sub_imu_ = this->create_subscription<sensor_msgs::msg::Imu>(imu_topic, imu_queue_depth, imu_cbk, imu_sub_opt);
         pubLaserCloudFull_ = this->create_publisher<sensor_msgs::msg::PointCloud2>("/cloud_registered", 20);
