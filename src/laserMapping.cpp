@@ -34,6 +34,7 @@
 // POSSIBILITY OF SUCH DAMAGE.
 #include <omp.h>
 #include <mutex>
+#include <atomic>
 #include <math.h>
 #include <thread>
 #include <fstream>
@@ -281,8 +282,15 @@ void lasermap_fov_segment()
     kdtree_delete_time = omp_get_wtime() - delete_begin;
 }
 
+// 受信数と 1 スキャンの処理時間（終了時に表示する．1 倍速で結果が変わる原因の調査用）
+std::atomic<long> stat_imu_recv{0}, stat_lidar_recv{0};
+long stat_proc_num = 0; double stat_proc_sum = 0.0, stat_proc_max = 0.0;
+vector<double> stat_map_pub_ms;   // map_publish_callback 1 回ごとの所要時間 [ms]
+vector<double> stat_proc_ms;      // 1 スキャンごとの処理時間 [ms]
+
 void standard_pcl_cbk(const sensor_msgs::msg::PointCloud2::UniquePtr msg) 
 {
+    stat_lidar_recv++;
     double cur_time = get_time_sec(msg->header.stamp);
     double preprocess_start_time = omp_get_wtime();
     /* preprocess outside the lock so that imu_cbk is not blocked */
@@ -314,6 +322,7 @@ double timediff_lidar_wrt_imu = 0.0;
 bool   timediff_set_flg = false;
 void livox_pcl_cbk(const livox_ros_driver2::msg::CustomMsg::UniquePtr msg) 
 {
+    stat_lidar_recv++;
     double cur_time = get_time_sec(msg->header.stamp);
     double preprocess_start_time = omp_get_wtime();
     /* preprocess outside the lock so that imu_cbk is not blocked */
@@ -356,6 +365,7 @@ void livox_pcl_cbk(const livox_ros_driver2::msg::CustomMsg::UniquePtr msg)
 
 void imu_cbk(const sensor_msgs::msg::Imu::UniquePtr msg_in)
 {
+    stat_imu_recv++;
     publish_count ++;
     // cout<<"IMU got at: "<<msg_in->header.stamp.toSec()<<endl;
     sensor_msgs::msg::Imu::SharedPtr msg(new sensor_msgs::msg::Imu(*msg_in));
@@ -839,6 +849,7 @@ public:
         this->declare_parameter<string>("map_file_path", "");
         this->declare_parameter<string>("common.lid_topic", "/livox/lidar");
         this->declare_parameter<string>("common.imu_topic", "/livox/imu");
+        this->declare_parameter<int>("common.imu_queue_depth", 10);
         this->declare_parameter<bool>("common.time_sync_en", false);
         this->declare_parameter<double>("common.time_offset_lidar_to_imu", 0.0);
         this->declare_parameter<double>("filter_size_corner", 0.5);
@@ -990,7 +1001,10 @@ public:
             rclcpp::QoS lidar_qos = (p_pre->lidar_type == MID360) ? rclcpp::QoS(20) : rclcpp::SensorDataQoS();
             sub_pcl_pc_ = this->create_subscription<sensor_msgs::msg::PointCloud2>(lid_topic, lidar_qos, standard_pcl_cbk, lidar_sub_opt);
         }
-        sub_imu_ = this->create_subscription<sensor_msgs::msg::Imu>(imu_topic, 10, imu_cbk, imu_sub_opt);
+        int imu_queue_depth = 10;
+        this->get_parameter_or<int>("common.imu_queue_depth", imu_queue_depth, 10);
+        RCLCPP_INFO(this->get_logger(), "imu queue depth: %d", imu_queue_depth);
+        sub_imu_ = this->create_subscription<sensor_msgs::msg::Imu>(imu_topic, imu_queue_depth, imu_cbk, imu_sub_opt);
         pubLaserCloudFull_ = this->create_publisher<sensor_msgs::msg::PointCloud2>("/cloud_registered", 20);
         pubLaserCloudFull_body_ = this->create_publisher<sensor_msgs::msg::PointCloud2>("/cloud_registered_body", 20);
         pubLaserCloudEffect_ = this->create_publisher<sensor_msgs::msg::PointCloud2>("/cloud_effected", 20);
@@ -1153,6 +1167,8 @@ private:
             t3 = omp_get_wtime();
             map_incremental();
             t5 = omp_get_wtime();
+            stat_proc_num++; stat_proc_sum += t5 - t0; stat_proc_max = std::max(stat_proc_max, t5 - t0);
+            stat_proc_ms.push_back(1000.0 * (t5 - t0));
             
             /******* Publish points *******/
             if (path_en)                         publish_path(pubPath_);
@@ -1195,7 +1211,10 @@ private:
 
     void map_publish_callback()
     {
-        if (map_pub_en) publish_map(pubLaserCloudMap_);
+        if (!map_pub_en) return;
+        const double t0 = omp_get_wtime();
+        publish_map(pubLaserCloudMap_);
+        stat_map_pub_ms.push_back(1000.0 * (omp_get_wtime() - t0));
     }
 
     void map_save_callback(std_srvs::srv::Trigger::Request::ConstSharedPtr req, std_srvs::srv::Trigger::Response::SharedPtr res)
@@ -1252,6 +1271,22 @@ int main(int argc, char** argv)
     auto node = std::make_shared<LaserMappingNode>();
     executor.add_node(node);
     executor.spin();
+    printf("[stats] imu received %ld, lidar received %ld, scans processed %ld, process time mean %.2f ms max %.2f ms\n",
+           stat_imu_recv.load(), stat_lidar_recv.load(), stat_proc_num,
+           stat_proc_num ? 1000.0 * stat_proc_sum / stat_proc_num : 0.0, 1000.0 * stat_proc_max);
+    {
+        // 処理時間の推移（前半と後半の平均）と，地図の送出 1 回の所要時間（最初と最後の 3 回）
+        const size_t n = stat_proc_ms.size();
+        double a = 0, b = 0;
+        for (size_t i = 0; i < n / 2; ++i) a += stat_proc_ms[i];
+        for (size_t i = n / 2; i < n; ++i) b += stat_proc_ms[i];
+        printf("[stats] process time first half mean %.2f ms, second half mean %.2f ms\n", n ? a / (n / 2) : 0.0, n ? b / (n - n / 2) : 0.0);
+        printf("[stats] map publish calls %zu, ms:", stat_map_pub_ms.size());
+        for (size_t i = 0; i < stat_map_pub_ms.size(); ++i)
+            if (i < 3 || i + 3 >= stat_map_pub_ms.size()) printf(" %.1f", stat_map_pub_ms[i]);
+        printf("\n");
+    }
+    fflush(stdout);
 
     if (rclcpp::ok())
         rclcpp::shutdown();
