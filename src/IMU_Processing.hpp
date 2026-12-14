@@ -65,6 +65,9 @@ class ImuProcess
   V3D  init_pos = Zero3d;
   bool init_rotate_grav = true;
 
+  bool init_done() const { return !imu_need_init_; }
+  V3D  init_mean_acc() const { return mean_acc; }   // 静止中の加速度の平均（IMU 座標系）
+
  private:
   void IMU_init(const MeasureGroup &meas, esekfom::esekf<state_ikfom, 12, input_ikfom> &kf_state, int &N);
   void UndistortPcl(const MeasureGroup &meas, esekfom::esekf<state_ikfom, 12, input_ikfom> &kf_state, PointCloudXYZI &pcl_in_out);

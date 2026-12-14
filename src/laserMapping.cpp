@@ -45,6 +45,7 @@
 #include <rclcpp/rclcpp.hpp>
 #include <Eigen/Core>
 #include "IMU_Processing.hpp"
+#include "gravity_check.h"
 #include <nav_msgs/msg/odometry.hpp>
 #include <nav_msgs/msg/path.hpp>
 #include <visualization_msgs/msg/marker.hpp>
@@ -1020,6 +1021,8 @@ public:
     }
 
 private:
+    bool grav_checked_ = false;
+
     void timer_callback()
     {
         mtx_buffer.lock();
@@ -1046,6 +1049,18 @@ private:
 
             p_imu->Process(Measures, kf, feats_undistort);
             state_point = kf.get_x();
+            if (!grav_checked_ && p_imu->init_done())
+            {
+                // 初期化の直後：姿勢と重力が静止中の加速度計と合っているか
+                grav_checked_ = true;
+                const double err = gravityAlignmentErrorDeg(state_point.rot.toRotationMatrix(),
+                                                            V3D(state_point.grav[0], state_point.grav[1], state_point.grav[2]),
+                                                            p_imu->init_mean_acc());
+                if (err > 0.5)
+                    RCLCPP_ERROR(this->get_logger(), "gravity check: rot^T(-grav) differs from mean acc by %.2f deg (initial pose and gravity are inconsistent)", err);
+                else
+                    RCLCPP_INFO(this->get_logger(), "gravity check: %.3f deg", err);
+            }
             pos_lid = state_point.pos + state_point.rot * state_point.offset_T_L_I;
 
             if (feats_undistort->empty() || (feats_undistort == NULL))

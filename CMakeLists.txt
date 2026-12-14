@@ -139,4 +139,14 @@ install(
   DESTINATION share/${PROJECT_NAME}
 )
 
+if(BUILD_TESTING)
+  find_package(ament_cmake_gtest REQUIRED)
+  # 初期姿勢と重力の扱いの試験（IMU_Processing.hpp を直接取り込む）
+  ament_add_gtest(test_gravity_init test/test_gravity_init.cpp)
+  target_include_directories(test_gravity_init PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src ${PCL_INCLUDE_DIRS})
+  target_link_libraries(test_gravity_init ${PCL_LIBRARIES} Eigen3::Eigen ${cpp_typesupport_target})
+  ament_target_dependencies(test_gravity_init ${dependencies})
+endif()
+
 ament_package()
