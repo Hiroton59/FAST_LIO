@@ -1,7 +1,7 @@
 #!/bin/bash
 # guidedog_localization を guide_dog_robot（go2_mpc_ws）に移し，bag を $GUIDEDOG_DATA に移した後に，
 # 段階 5 のやり直しの試験 1（分離型との比較）と 4b（静止中のリセット）が移す前と同じ結果になるか．判定基準は README の 5c-1．
-# 使い方: run_relocate_check.sh 出力dir 移す前の出力dir（run_stage5b.sh の出力）
+# 使い方: run_relocate_check.sh 出力dir 移す前の出力dir（run_stage5b.sh の出力） [only1]   （only1：試験 1 だけ）
 HERE=$(cd $(dirname $0); pwd); IP=$HERE/../init_pose; OUT=${1:?出力dir}; PRE=${2:?移す前の stage5b の出力dir}; mkdir -p $OUT
 unset MAP_VOXEL PRE_ARGS
 source $HERE/../guidedog_env.sh
@@ -23,6 +23,7 @@ i, j = np.array(ii).T; d = np.linalg.norm(a[i, 1:3] - b[j, 1:3], axis=1)
 print(f'共通 {len(d)} 個，xy の差 RMS {np.sqrt((d ** 2).mean()) * 1000:.3f} mm，最大 {d.max() * 1000:.3f} mm')
 PY
 $E init $OUT/n1.log $OUT/n2.log
+[ "$3" = "only1" ] && exit 0
 for d in "1.0 30.0 d1" "1.5 60.0 d2"; do set -- $d
   echo "== 4b. 静止中のリセット（6 s に +$1 m・+$2°）×2"
   for i in 1 2; do

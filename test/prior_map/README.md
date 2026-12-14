@@ -853,7 +853,7 @@ bag 2 は出発点 (−1.45, −0.05) から西 → 北の廊下 → 東 → 南
 - **guidedog_localization**：guide_dog_robot の feature/prior-map-localization に `git subtree add --prefix=guidedog_localization`（`--squash` なし）で取り込んだ．
   マージコミットの 2 番目の親から，手元のリポジトリの 889b1a0〜cda7dde の 11 コミットがそのまま残る（`git log <マージ>^2`）．
   `maps/map_level2.pcd`・`.yaml` だけをリポジトリに入れ（`.gitignore` の `!/maps/*.pcd`），launch の `map_path` の既定をそこにした．
-- **~/slam_ws/src/guidedog_localization**：消さずに `COLCON_IGNORE` を置いた．`~/slam_ws/build`・`install` の guidedog_localization は scratch に移した
+- **~/slam_ws/src/guidedog_localization**：（このときは）消さずに `COLCON_IGNORE` を置いた（5c-4 で消した）．`~/slam_ws/build`・`install` の guidedog_localization は scratch に移した
   （残っていると source の順番で使われる方が変わる）．go2_mpc_ws でビルドし，`ros2 pkg prefix guidedog_localization` が
   `~/go2_mpc_ws/install/guidedog_localization` を指すこと，slam_ws だけを source すると見つからないことを確かめた．
 - **bag**：`~/guidedog_data/bag/` にコピーした（33 ファイル，605 MB．`diff -r` と sha256 で同じことを確かめた．元の `bag/` は消していない）．
@@ -867,6 +867,17 @@ bag 2 は出発点 (−1.45, −0.05) から西 → 北の廊下 → 東 → 南
 | 1 | 統合型 2 回とも，**移す前の n2 とビット単位で一致**（RMS 0.000 mm．n1 とは 0.900 mm）．分離型は移す前の sep1 と xy の差 RMS 0.333 mm，最大 1.5 mm．分離型との差 xy RMS 0.0168 m，最大 0.0471 m，yaw 最大 0.56°（移す前 0.0167 m・0.0464 m）．LOST 0 回，初期化の yaw の差 −0.157° | **合格** |
 | 4b | 4 回とも：LOST +0.76〜+0.89 s，静止中のリセット（静止 5.70〜5.81 s），**送った時刻 7.35〜8.47 s（< 12.45 s）**，戻って保ったのは外乱から 1.30〜2.50 s，**gravity_check 0.269〜0.326°** | **合格**（移す前と同じ判定） |
 | 4b の移す前との差（判定しない） | +1.0 m・+30° の 1 回目と +1.5 m・+60° の 2 回目は移す前の回とビット単位で一致．残りの 2 回はリセットの時刻（7.35 s，7.85 s）が移す前のどの回とも違い，差 RMS 74〜236 mm | 記録 |
+
+### 5c-4. 古い控えと元の bag を消した（2026/12/14，利用者の判断）
+- 消す前の確認（測った結果）：`~/guidedog_data/bag/` と元の `bag/` の 33 ファイルの sha256 が同じ（コピーしたときの値とも同じ）．
+  guide_dog_robot のリモートの feature/prior-map-localization（`git fetch` の後，先頭 1458ff7）に 35b37ec と 889b1a0〜cda7dde の 11 コミットがある．
+- `~/slam_ws/src/guidedog_localization` をディレクトリごと消した（元の `bag/` と，guide_dog_robot に入れていない README の注記のコミット 24c7e6e も一緒に消えた）．
+  scratch に移していた slam_ws の build・install の guidedog_localization も消した．bag は `~/guidedog_data/bag/` だけ．
+- 消した後に slam_ws（fast_lio）と go2_mpc_ws（guidedog_localization，guidedog_odometry，guidedog_bringup）をビルドし直した：
+  `ros2 pkg prefix guidedog_localization` は `~/go2_mpc_ws/install/guidedog_localization`，slam_ws だけを source すると見つからない．
+  go2_mpc_ws の setup.bash だけでも fast_lio（slam_ws）が見つかる．slam_ws を source せずに guidedog_localization をビルドすると fast_lio が見つからず失敗する．
+- 試験 1（`run_relocate_check.sh 出力dir 移す前 only1`，基準は 5c-1）：統合型 2 回とも移す前の n2 とビット単位で一致，分離型は移す前と RMS 0.325 mm，
+  分離型との差 xy RMS 0.0168 m・最大 0.0471 m，LOST 0 回，初期化の yaw の差 −0.157° → **合格**（5c-3 と同じ結果）．
 
 ## 地図と経路の座標（2026/12/14 の判断）
 - 以降の段階と試験は map_level2 を使う．
