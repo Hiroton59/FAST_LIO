@@ -149,6 +149,12 @@ if(BUILD_TESTING)
     ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src ${PCL_INCLUDE_DIRS})
   target_link_libraries(test_gravity_init ${PCL_LIBRARIES} Eigen3::Eigen ${cpp_typesupport_target})
   ament_target_dependencies(test_gravity_init ${dependencies})
+  # リセットで使う重力とバイアスの試験（段階 4）
+  ament_add_gtest(test_reset_state test/test_reset_state.cpp)
+  target_include_directories(test_reset_state PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src ${PCL_INCLUDE_DIRS})
+  target_link_libraries(test_reset_state ${PCL_LIBRARIES} Eigen3::Eigen ${cpp_typesupport_target})
+  ament_target_dependencies(test_reset_state ${dependencies})
 endif()
 
 ament_package()
