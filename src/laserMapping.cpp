@@ -878,6 +878,12 @@ public:
         this->declare_parameter<vector<double>>("mapping.init_pos", vector<double>{0., 0., 0.});
         this->declare_parameter<vector<double>>("mapping.init_rpy_deg", vector<double>{0., 0., 0.});
         this->declare_parameter<bool>("mapping.init_rotate_gravity", true);
+        // 起動時の取り付け角の監視：静止中の加速度の平均から IMU の roll・pitch を求め，期待値から外れたら WARN．
+        // 既定の期待値は 2026/12/02 の bag 1・2 の静止中の値（pitch 17.29°・16.99°，roll −0.22°・−0.76°）から決めた．
+        this->declare_parameter<bool>("mount_check.enable", true);
+        this->declare_parameter<double>("mount_check.expected_pitch_deg", 17.1);
+        this->declare_parameter<double>("mount_check.expected_roll_deg", -0.49);
+        this->declare_parameter<double>("mount_check.tolerance_deg", 1.0);
 
         this->get_parameter_or<bool>("publish.path_en", path_en, true);
         this->get_parameter_or<bool>("publish.effect_map_en", effect_pub_en, false);
@@ -960,6 +966,10 @@ public:
             RCLCPP_INFO(this->get_logger(), "initial state: pos [%.4f %.4f %.4f], rpy [%.3f %.3f %.3f] deg, rotate gravity: %s",
                         ip[0], ip[1], ip[2], irpy[0], irpy[1], irpy[2], rot_grav ? "true" : "false");
         }
+        this->get_parameter_or<bool>("mount_check.enable", mount_check_en_, true);
+        this->get_parameter_or<double>("mount_check.expected_pitch_deg", mount_pitch_ref_, 17.1);
+        this->get_parameter_or<double>("mount_check.expected_roll_deg", mount_roll_ref_, -0.49);
+        this->get_parameter_or<double>("mount_check.tolerance_deg", mount_tol_, 1.0);
         p_imu->set_gyr_cov(V3D(gyr_cov, gyr_cov, gyr_cov));
         p_imu->set_acc_cov(V3D(acc_cov, acc_cov, acc_cov));
         p_imu->set_gyr_bias_cov(V3D(b_gyr_cov, b_gyr_cov, b_gyr_cov));
@@ -1036,6 +1046,8 @@ public:
 
 private:
     bool grav_checked_ = false;
+    bool mount_check_en_ = true;
+    double mount_pitch_ref_ = 17.1, mount_roll_ref_ = -0.49, mount_tol_ = 1.0;   // [deg]
 
     void timer_callback()
     {
@@ -1074,6 +1086,19 @@ private:
                     RCLCPP_ERROR(this->get_logger(), "gravity check: rot^T(-grav) differs from mean acc by %.2f deg (initial pose and gravity are inconsistent)", err);
                 else
                     RCLCPP_INFO(this->get_logger(), "gravity check: %.3f deg", err);
+                if (mount_check_en_)
+                {
+                    // 取り付け角：静止中の加速度の平均（上向き）から IMU の roll・pitch（静的 TF と同じ ZYX の定義）
+                    const V3D a = p_imu->init_mean_acc();
+                    const double roll = std::atan2(a.y(), a.z()) * 180.0 / M_PI;
+                    const double pitch = std::atan2(-a.x(), std::hypot(a.y(), a.z())) * 180.0 / M_PI;
+                    RCLCPP_INFO(this->get_logger(), "mount check: IMU roll %.3f deg, pitch %.3f deg (expected roll %.2f, pitch %.2f, tolerance %.2f)",
+                                roll, pitch, mount_roll_ref_, mount_pitch_ref_, mount_tol_);
+                    if (std::fabs(roll - mount_roll_ref_) > mount_tol_ || std::fabs(pitch - mount_pitch_ref_) > mount_tol_)
+                        RCLCPP_WARN(this->get_logger(), "mount check: IMU roll %.3f / pitch %.3f deg differ from expected %.2f / %.2f by more than %.2f deg. "
+                                    "Check the mounting, the posture of the robot and that it is standing still on level ground.",
+                                    roll, pitch, mount_roll_ref_, mount_pitch_ref_, mount_tol_);
+                }
             }
             pos_lid = state_point.pos + state_point.rot * state_point.offset_T_L_I;
 
