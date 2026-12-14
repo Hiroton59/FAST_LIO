@@ -234,6 +234,12 @@ void points_cache_collect()
 
 BoxPointType LocalMap_Points;
 bool Localmap_Initialized = false;
+
+// 座標系の名前（frames.world，frames.body）と，事前地図を固定した自己位置推定モード（localization.enable）
+string world_frame = "camera_init", body_frame = "body";
+bool   loc_mode = false;
+V3D    grav_init_world = Zero3d;   // IMU の初期化直後の重力（world 座標系）．地図のメタデータに書く
+bool   grav_init_valid = false;
 void lasermap_fov_segment()
 {
     cub_needrm.clear();
@@ -535,7 +541,7 @@ void publish_frame_world(rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::Share
         pcl::toROSMsg(*laserCloudWorld, laserCloudmsg);
         // laserCloudmsg.header.stamp = ros::Time().fromSec(lidar_end_time);
         laserCloudmsg.header.stamp = get_ros_time(lidar_end_time);
-        laserCloudmsg.header.frame_id = "camera_init";
+        laserCloudmsg.header.frame_id = world_frame;
         pubLaserCloudFull->publish(laserCloudmsg);
         publish_count -= PUBFRAME_PERIOD;
     }
@@ -590,7 +596,7 @@ void publish_frame_body(rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::Shared
     sensor_msgs::msg::PointCloud2 laserCloudmsg;
     pcl::toROSMsg(*laserCloudIMUBody, laserCloudmsg);
     laserCloudmsg.header.stamp = get_ros_time(lidar_end_time);
-    laserCloudmsg.header.frame_id = "body";
+    laserCloudmsg.header.frame_id = body_frame;
     pubLaserCloudFull_body->publish(laserCloudmsg);
     publish_count -= PUBFRAME_PERIOD;
 }
@@ -610,7 +616,7 @@ void publish_effect_world(rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::Shar
     sensor_msgs::msg::PointCloud2 laserCloudFullRes3;
     pcl::toROSMsg(*laserCloudWorld, laserCloudFullRes3);
     laserCloudFullRes3.header.stamp = get_ros_time(lidar_end_time);
-    laserCloudFullRes3.header.frame_id = "camera_init";
+    laserCloudFullRes3.header.frame_id = world_frame;
     pubLaserCloudEffect->publish(laserCloudFullRes3);
 }
 
@@ -635,7 +641,7 @@ void publish_map(rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pub
     pcl::toROSMsg(*pcl_wait_pub, laserCloudmsg);
     // laserCloudmsg.header.stamp = ros::Time().fromSec(lidar_end_time);
     laserCloudmsg.header.stamp = get_ros_time(lidar_end_time);
-    laserCloudmsg.header.frame_id = "camera_init";
+    laserCloudmsg.header.frame_id = world_frame;
     pubLaserCloudMap->publish(laserCloudmsg);
 
     // sensor_msgs::msg::PointCloud2 laserCloudMap;
@@ -649,6 +655,30 @@ void save_to_pcd()
 {
     pcl::PCDWriter pcd_writer;
     pcd_writer.writeBinary(map_file_path, *pcl_wait_pub);
+
+    // 地図のメタデータ（同じ場所の .yaml）：world 座標系での重力の向きなど．prepare_map が地図座標系に直す
+    string meta = map_file_path;
+    const size_t dot = meta.find_last_of('.');
+    meta = (dot == string::npos ? meta : meta.substr(0, dot)) + ".yaml";
+    std::ofstream f(meta);
+    if (!f) return;
+    auto vec = [](const V3D &v) { char b[128]; snprintf(b, sizeof(b), "[%.9f, %.9f, %.9f]", v.x(), v.y(), v.z()); return string(b); };
+    const V3D g_end(state_point.grav[0], state_point.grav[1], state_point.grav[2]);
+    const time_t now = time(nullptr);
+    char tbuf[64]; strftime(tbuf, sizeof(tbuf), "%Y-%m-%dT%H:%M:%S%z", localtime(&now));
+    f << "# 地図のメタデータ（FAST-LIO の map_save が出力）\n";
+    f << "frame: " << world_frame << "\n";
+    f << "# 重力の向き（この座標系での単位ベクトル，下向き）．IMU の初期化直後（静止中の加速度の平均）の値\n";
+    f << "gravity_direction: " << (grav_init_valid ? vec(grav_init_world.normalized()) : string("null")) << "\n";
+    f << "# 参考：保存した時点のフィルタの重力の推定（走行中に加速度のバイアスとともに動く）\n";
+    f << "gravity_direction_at_save: " << vec(g_end.normalized()) << "\n";
+    f << "gravity_source: \"FAST-LIO IMU initialization (static mean acceleration)\"\n";
+    f << "init_pos: " << vec(p_imu->init_pos) << "\n";
+    const V3D rpy = p_imu->init_rot.eulerAngles(2, 1, 0).reverse() * 180.0 / M_PI;
+    f << "init_rpy_deg: " << vec(rpy) << "\n";
+    f << "extrinsic_lidar_to_imu_T: " << vec(Lidar_T_wrt_IMU) << "\n";
+    f << "source_bag: \"\"   # 分からないので空．必要なら手で書く\n";
+    f << "created: \"" << tbuf << "\"\n";
 }
 
 template<typename T>
@@ -666,8 +696,8 @@ void set_posestamp(T & out)
 
 void publish_odometry(const rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr pubOdomAftMapped, std::unique_ptr<tf2_ros::TransformBroadcaster> & tf_br)
 {
-    odomAftMapped.header.frame_id = "camera_init";
-    odomAftMapped.child_frame_id = "body";
+    odomAftMapped.header.frame_id = world_frame;
+    odomAftMapped.child_frame_id = body_frame;
     odomAftMapped.header.stamp = get_ros_time(lidar_end_time);
     set_posestamp(odomAftMapped.pose);
     pubOdomAftMapped->publish(odomAftMapped);
@@ -684,8 +714,8 @@ void publish_odometry(const rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPt
     }
 
     geometry_msgs::msg::TransformStamped trans;
-    trans.header.frame_id = "camera_init";
-    trans.child_frame_id = "body";
+    trans.header.frame_id = world_frame;
+    trans.child_frame_id = body_frame;
     trans.header.stamp = get_ros_time(lidar_end_time);
     trans.transform.translation.x = odomAftMapped.pose.pose.position.x;
     trans.transform.translation.y = odomAftMapped.pose.pose.position.y;
@@ -701,7 +731,8 @@ void publish_path(rclcpp::Publisher<nav_msgs::msg::Path>::SharedPtr pubPath)
 {
     set_posestamp(msg_body_pose);
     msg_body_pose.header.stamp = get_ros_time(lidar_end_time); // ros::Time().fromSec(lidar_end_time);
-    msg_body_pose.header.frame_id = "camera_init";
+    msg_body_pose.header.frame_id = world_frame;
+    path.header.frame_id = world_frame;   // frames.world はコンストラクタの途中で決まるので，送るたびに入れる
 
     /*** if path is too large, the rvis will crash ***/
     static int jjj = 0;
@@ -878,6 +909,11 @@ public:
         this->declare_parameter<vector<double>>("mapping.init_pos", vector<double>{0., 0., 0.});
         this->declare_parameter<vector<double>>("mapping.init_rpy_deg", vector<double>{0., 0., 0.});
         this->declare_parameter<bool>("mapping.init_rotate_gravity", true);
+        this->declare_parameter<string>("frames.world", "");   // 空なら camera_init（localization.enable のときは map）
+        this->declare_parameter<string>("frames.body", "body");
+        this->declare_parameter<bool>("localization.enable", false);
+        this->declare_parameter<string>("localization.prior_map_path", "");
+        this->declare_parameter<double>("localization.map_voxel", -1.0);  // 負なら filter_size_map，0 なら間引かない
         // 起動時の取り付け角の監視：静止中の加速度の平均から IMU の roll・pitch を求め，期待値から外れたら WARN．
         // 既定の期待値は 2026/12/02 の bag 1・2 の静止中の値（pitch 17.29°・16.99°，roll −0.22°・−0.76°）から決めた．
         this->declare_parameter<bool>("mount_check.enable", true);
@@ -924,7 +960,7 @@ public:
         RCLCPP_INFO(this->get_logger(), "p_pre->lidar_type %d", p_pre->lidar_type);
 
         path.header.stamp = this->get_clock()->now();
-        path.header.frame_id ="camera_init";
+        path.header.frame_id =world_frame;
 
         // /*** variables definition ***/
         // int effect_feat_num = 0, frame_num = 0;
@@ -943,6 +979,17 @@ public:
         memset(point_selected_surf, true, sizeof(point_selected_surf));
         memset(res_last, -1000.0f, sizeof(res_last));
 
+        {
+            // 座標系の名前と，事前地図を固定した自己位置推定モード
+            string wf, bf;
+            this->get_parameter_or<string>("frames.world", wf, "");
+            this->get_parameter_or<string>("frames.body", bf, "body");
+            this->get_parameter_or<bool>("localization.enable", loc_mode, false);
+            world_frame = !wf.empty() ? wf : (loc_mode ? "map" : "camera_init");
+            body_frame = bf;
+            RCLCPP_INFO(this->get_logger(), "frames: world '%s', body '%s'", world_frame.c_str(), body_frame.c_str());
+            if (loc_mode) load_prior_map();
+        }
         Lidar_T_wrt_IMU<<VEC_FROM_ARRAY(extrinT);
         Lidar_R_wrt_IMU<<MAT_FROM_ARRAY(extrinR);
         p_imu->set_extrinsic(Lidar_T_wrt_IMU, Lidar_R_wrt_IMU);
@@ -1079,6 +1126,8 @@ private:
             {
                 // 初期化の直後：姿勢と重力が静止中の加速度計と合っているか
                 grav_checked_ = true;
+                grav_init_world = V3D(state_point.grav[0], state_point.grav[1], state_point.grav[2]);
+                grav_init_valid = true;
                 const double err = gravityAlignmentErrorDeg(state_point.rot.toRotationMatrix(),
                                                             V3D(state_point.grav[0], state_point.grav[1], state_point.grav[2]),
                                                             p_imu->init_mean_acc());
@@ -1111,7 +1160,7 @@ private:
             flg_EKF_inited = (Measures.lidar_beg_time - first_lidar_time) < INIT_TIME ? \
                             false : true;
             /*** Segment the map in lidar FOV ***/
-            lasermap_fov_segment();
+            if (!loc_mode) lasermap_fov_segment();   // 事前地図を固定するモードでは地図を削らない
 
             /*** downsample the feature points in a scan ***/
             downSizeFilterSurf.setInputCloud(feats_undistort);
@@ -1190,7 +1239,7 @@ private:
 
             /*** add the feature points to map kdtree ***/
             t3 = omp_get_wtime();
-            map_incremental();
+            if (!loc_mode) map_incremental();        // 事前地図を固定するモードでは地図に足さない
             t5 = omp_get_wtime();
             stat_proc_num++; stat_proc_sum += t5 - t0; stat_proc_max = std::max(stat_proc_max, t5 - t0);
             stat_proc_ms.push_back(1000.0 * (t5 - t0));
@@ -1232,6 +1281,48 @@ private:
                 dump_lio_state_to_log(fp);
             }
         }
+    }
+
+    // 事前地図を読み込み，間引いて ikd-tree を作る．地図の更新（追加・削除）は timer_callback で止める．
+    void load_prior_map()
+    {
+        string path;
+        double voxel = -1.0;
+        this->get_parameter_or<string>("localization.prior_map_path", path, "");
+        this->get_parameter_or<double>("localization.map_voxel", voxel, -1.0);
+        if (voxel < 0.0) voxel = filter_size_map_min;
+        if (map_pub_en)
+        {
+            RCLCPP_WARN(this->get_logger(), "localization.enable: publish.map_en is forced to false (the map is fixed)");
+            map_pub_en = false;
+        }
+        if (pcd_save_en)
+        {
+            RCLCPP_WARN(this->get_logger(), "localization.enable: pcd_save.pcd_save_en is forced to false (the map is fixed)");
+            pcd_save_en = false;
+        }
+        PointCloudXYZI::Ptr raw(new PointCloudXYZI());
+        if (path.empty() || pcl::io::loadPCDFile<PointType>(path, *raw) != 0 || raw->empty())
+        {
+            RCLCPP_FATAL(this->get_logger(), "localization.enable: cannot load localization.prior_map_path '%s'", path.c_str());
+            throw std::runtime_error("cannot load prior map");
+        }
+        PointCloudXYZI::Ptr map(new PointCloudXYZI());
+        if (voxel > 0.0)
+        {
+            pcl::VoxelGrid<PointType> vg;
+            vg.setLeafSize(voxel, voxel, voxel);
+            vg.setInputCloud(raw);
+            vg.filter(*map);
+        }
+        else
+        {
+            *map = *raw;
+        }
+        ikdtree.set_downsample_param(filter_size_map_min);
+        ikdtree.Build(map->points);
+        RCLCPP_INFO(this->get_logger(), "localization: prior map '%s': %zu points, voxel %.2f m -> %zu points in ikd-tree (world frame '%s')",
+                    path.c_str(), raw->size(), voxel, map->size(), world_frame.c_str());
     }
 
     void map_publish_callback()

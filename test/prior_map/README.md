@@ -104,3 +104,101 @@ FAST-LIO の ikd-tree に事前地図を読み込んで固定し，毎スキャ�
 - そこから feature/prior-map-localization を作った．未コミットの config/mid360.yaml（map_file_path の絶対パス）は，切り替えた後も
   作業ツリーに残っている（`git diff` で同じ 1 行の差）．
 - guidedog_localization：main（889b1a0，c111807，2ffa305．作業ツリーに変更なし）から feature/prior-map-localization を作った．
+
+## 段階 1：地図の読み込みと固定（2026/12/14）
+
+### 1-1. 実装
+`src/laserMapping.cpp` だけを変えた．新しいパラメータの既定値ではどれも従来と同じ動作になる（1-4 で確かめた）．
+
+| パラメータ | 既定 | 意味 |
+|---|---|---|
+| `frames.world` | `""` | 世界座標系の名前．空なら `camera_init`，`localization.enable` のときは `map` |
+| `frames.body` | `"body"` | IMU の座標系の名前 |
+| `localization.enable` | `false` | true で事前地図を ikd-tree に読み込んで固定する |
+| `localization.prior_map_path` | `""` | 事前地図の PCD（map 座標系） |
+| `localization.map_voxel` | `-1.0` | 地図を間引く大きさ [m]．負なら `filter_size_map`（0.5），0 なら間引かない |
+
+`localization.enable` が true のとき：
+- 起動時に地図を読み込み，VoxelGrid で間引いて `ikdtree.Build` する（読めなければ FATAL を出して止まる）．
+- `lasermap_fov_segment` と `map_incremental` を呼ばない（地図は変わらない）．
+- `publish.map_en` と `pcd_save.pcd_save_en` を false にして WARN を出す．
+- 世界座標系の名前は `map`（/Odometry，/path，/cloud_registered，TF の親）．
+- 初期姿勢は今は `mapping.init_pos`・`init_rpy_deg`（map での IMU の姿勢）で与える．
+  `/fast_lio/initial_pose` での受け取りと `extrinsic.base_to_imu`（段階 0 の案 A）は段階 2 で入れる．
+
+地図のメタデータ：地図作成モードで map_save したとき，`map_file_path` の拡張子を `.yaml` に替えたファイルも書く
+（frame，IMU の初期化直後の重力の向き，保存時のフィルタの重力，初期姿勢，LiDAR→IMU，日時）．
+guidedog_localization の prepare_map は，入力の横に `.yaml` があれば重力の向きを `--tf` で回して map 座標系に直し，
+出力の横に `.yaml` を書く（入力のメタデータは `# in:` で残す）．
+
+試験用のスクリプト（このディレクトリ）：
+
+| ファイル | 内容 |
+|---|---|
+| `make_map_meta.py` | map_save より前に作った既存の地図の `map.yaml` を，bag の静止中の加速度から作る |
+| `clean_map.py` | 5 番目の近傍が √5 m より遠い点を除いた地図を別名で書く（元の地図は上書きしない）．`.yaml` も写す |
+| `cmp_sep.py` | 統合型の軌跡を base_link に直し，分離型の結果と比べる |
+| `run_stage1.sh` | 段階 1 の試験一式．`run_all.sh 出力dir` から呼ぶ |
+
+### 1-2. prepare_map の `--tf` が取るもの（調べた結果）
+prepare_map は入力の点（camera_init 座標系）に `--tf` の変換を掛けて map 座標系にする．つまり `--tf` は
+**T_map_camera_init** で，camera_init の原点は起動時の **IMU** なので，値は **base_link→IMU**
+`0.2992 0.0233 0.0545 0 15.00003507652495 0` になる（静的 TF map→camera_init と同じ値）．
+guidedog の README の例 `0.3 0.0 0.1 0 15 0` は base_link→LiDAR（計算すると (0.300, 0.000, 0.100)，15°）で，
+IMU とは y で 23 mm，z で 45 mm 違う．README の例と説明を base_link→IMU に直した．
+
+### 1-3. 地図の準備（測った結果）
+- 外れ値：`clean_map.py` で除いたのは (−7.29, −59.76, 3.68) の 1 点（5 番目の近傍 51.96 m）．12793 点 → 12792 点．
+  出力は `bag/20261202/1/map_clean.pcd`・`map_clean.yaml`．元の `map.pcd` はそのまま．
+- 既存の地図のメタデータ `bag/20261202/1/map.yaml`（`make_map_meta.py`）：bag 1 の最初 5 s（1001 サンプル）の加速度の平均を
+  base_link→IMU で回したもの．map の上向きは roll −0.210°，pitch 2.287°．
+  重力の向き（下向き）は [0.039913, 0.003671, −0.999196]．
+- 照合：bag 1 を地図作成モードで走らせて map_save → prepare_map で作ったメタデータでは [0.039505, 0.003158, −0.999214]．
+  上の値との違いは 0.038°．
+  （FAST-LIO の IMU の初期化は最初の数十サンプルの平均で，上は 5 s の平均．この差だと思うが（未確認）．）
+
+**重力（pitch 2.29°）と床の法線（約 1.9°）の 0.4° の違い**
+
+測った結果：
+- FAST-LIO の重力の推定を map 座標系で見ると，pitch は t = 0.3 s と 13.1 s で 2.26°，62 s で 1.79〜1.80°（init_pose の i3_none_t と i3_none_f の mat_pre）．
+- 同じ間に，加速度のバイアスの推定は 0 から (0.027, 0.119, −0.092) と (−0.082, 0.015, −0.129) m/s² まで動いた．
+- 床の法線から求めた傾き（約 1.92°）は，この 2 つの値（2.26°，1.80°）の間にある．
+
+考察（未確認）：
+- 静止中の加速度だけでは，加速度のバイアスと傾きを区別できない．0.0065 g（0.064 m/s²）の水平方向のバイアスが約 0.37° に当たり，
+  上のバイアスの推定の大きさと同じくらい．メタデータの重力は「バイアスを 0 とした静止中の向き」なので，0.4° ほどの誤差はありうる．
+- 床そのものが map の xy 平面に対して傾いている（地図の作り方による），床の点の当てはめの偏り，という可能性もある．
+- 段階 2 の roll・pitch の検査（1° 以上ずれたら失敗）は，この 0.4° より十分大きいので，判定には影響しないと考える．
+
+### 1-4. 既定（enable false）で従来と同じか（測った結果）
+改修前（5141bc5 の laserMapping.cpp．`git stash` で戻してビルド）と改修後で，bag 1 を既定の設定・1 倍速で走らせた．
+- /Odometry の 618 姿勢を書いた csv：**ビット単位で一致**（`cmp`）．
+- /cloud_registered の 34410 点：一致（`np.array_equal`）．
+- ログは `frames: world 'camera_init', body 'body'`．
+`run_stage1.sh` で比べるときは，改修前の結果の csv を `OLD_REF=` で渡す．
+
+### 1-5. 統合型で bag 2 を走らせた結果（測った結果）
+初期姿勢は bag 2 の正しい姿勢 base_link (−1.45, −0.05, yaw −2.988 rad) に base_link→IMU を掛けた
+map→IMU (−1.7421, −0.1188, 0.0545)，rpy (0, 15, −171.1998)°．地図は map_clean.pcd．1 倍速．
+`pcd_save_en` と `map_en` は true を渡し，強制的に無効になるのを見た．
+
+| map_voxel | ikd-tree の点の数 | 1 スキャンの処理時間 平均 / 最大 | 分離型との差 xy RMS / 最大 | yaw の差 最大 |
+|---|---|---|---|---|
+| 0.5 | 3016 | 2.19 / 2.90 ms | 0.021 / 0.049 m | 0.79° |
+| 0（間引かない） | 12792 | 2.51 / 41.23 ms | 0.015 / 0.045 m | 0.47° |
+
+- ログ：`frames: world 'map'`，`publish.map_en is forced to false`，`pcd_save.pcd_save_en is forced to false` の WARN が出た．
+- `gravity check: 0.000 deg`，mount check は IMU roll −0.781°・pitch 17.008°（基準の 1° 以内）．
+- 分離型との比較は，分離型（`init_pose/loc/run_loc.sh`，FAST-LIO＋guidedog_localization）の map→base_link の 455 点との差．
+  これは段階 5 の試験 1 の判定ではない（段階 5 では外れ値を除いた地図で両方を走らせて比べる）．
+- 492 スキャンを処理（受信 500）．最初の 7 スキャンで `No point, skip this scan!` が出た（どちらも 7 回）．
+  bag 1 の地図作成モードでは 1 回だった．IMU の初期化中のスキャンだと思うが，bag 2 の地図作成モードでは数えていない（未確認）．
+- `run_all.sh` でやり直した 2 回目（14:00）：統合型の /Odometry の csv は map_voxel 0.5・0 とも 1 回目と**ビット単位で一致**，
+  既定（enable false）の csv も一致した．処理時間は 0.5 で 2.22 / 6.99 ms，0 で 2.44 / 3.22 ms．
+  分離型との差は 0.022 / 0.049 m と 0.016 / 0.046 m（分離型の側を走らせ直したので少し変わった）．
+- 1 回目の map_voxel 0 の最大 41 ms は 2 回目には出ず（3.22 ms），1 回だけの値だった．原因は調べていない（未確認）．
+  段階 5 の試験 8 で処理時間を詳しく測る．
+
+### 1-6. 段階 1 でしていないこと
+- `extrinsic.base_to_imu` と静的 TF の送出（案 A）：段階 2 で初期位置の受け取りと一緒に入れる．
+- 初期位置を待つ間に毎スキャン状態を戻す処理，重力の基準値の保存，/fast_lio/initial_pose：段階 2．
