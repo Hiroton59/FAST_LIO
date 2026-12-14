@@ -57,6 +57,7 @@
 #include <pcl/point_types.h>
 #include <pcl/filters/voxel_grid.h>
 #include <pcl/io/pcd_io.h>
+#include <pcl/common/transforms.h>
 #include <sensor_msgs/msg/point_cloud2.hpp>
 #include <sensor_msgs/msg/imu.hpp>
 #include <std_srvs/srv/trigger.hpp>
@@ -64,6 +65,7 @@
 #include <tf2_ros/static_transform_broadcaster.h>
 #include <geometry_msgs/msg/pose_with_covariance_stamped.hpp>
 #include <std_msgs/msg/string.hpp>
+#include <fast_lio/msg/health.hpp>
 #include <geometry_msgs/msg/transform_stamped.hpp>
 #include <geometry_msgs/msg/vector3.hpp>
 #include <livox_ros_driver2/msg/custom_msg.hpp>
@@ -245,6 +247,11 @@ string world_frame = "camera_init", body_frame = "body";
 bool   loc_mode = false;
 V3D    grav_init_world = Zero3d;   // IMU の初期化直後の重力（world 座標系）．地図のメタデータに書く
 bool   grav_init_valid = false;
+bool   pcd_level_with_gravity = false;
+// /Odometry の twist：角速度（IMU 座標系，そのスキャンの IMU の平均からジャイロのバイアスを引く）と，
+// base_link の原点の IMU 座標系での位置 r（extrinsic.base_to_imu が有効なときだけ 0 以外）
+V3D    odom_omega = Zero3d;
+V3D    lever_r_ib = Zero3d;   // pcd_save.level_with_gravity：保存する地図を重力で水平にする
 void lasermap_fov_segment()
 {
     cub_needrm.clear();
@@ -659,7 +666,21 @@ void publish_map(rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pub
 void save_to_pcd()
 {
     pcl::PCDWriter pcd_writer;
-    pcd_writer.writeBinary(map_file_path, *pcl_wait_pub);
+    // pcd_save.level_with_gravity：IMU の初期化直後の重力を -z に重ねる最小の回転で，原点のまわりに地図を回す
+    const bool level = pcd_level_with_gravity && grav_init_valid;
+    if (pcd_level_with_gravity && !grav_init_valid)
+        std::cerr << "[WARN] pcd_save.level_with_gravity: gravity is not initialized; the map is saved without leveling" << std::endl;
+    const M3D Rl = level ? levelingRotation(grav_init_world) : Eye3d;
+    if (level)
+    {
+        PointCloudXYZI out;
+        pcl::transformPointCloud(*pcl_wait_pub, out, Eigen::Affine3f(Rl.cast<float>()));
+        pcd_writer.writeBinary(map_file_path, out);
+    }
+    else
+    {
+        pcd_writer.writeBinary(map_file_path, *pcl_wait_pub);
+    }
 
     // 地図のメタデータ（同じ場所の .yaml）：world 座標系での重力の向きなど．prepare_map が地図座標系に直す
     string meta = map_file_path;
@@ -672,11 +693,17 @@ void save_to_pcd()
     const time_t now = time(nullptr);
     char tbuf[64]; strftime(tbuf, sizeof(tbuf), "%Y-%m-%dT%H:%M:%S%z", localtime(&now));
     f << "# 地図のメタデータ（FAST-LIO の map_save が出力）\n";
-    f << "frame: " << world_frame << "\n";
+    f << "frame: " << world_frame << (level ? "   # leveled: 下の leveling_R を掛けた座標系" : "") << "\n";
     f << "# 重力の向き（この座標系での単位ベクトル，下向き）．IMU の初期化直後（静止中の加速度の平均）の値\n";
-    f << "gravity_direction: " << (grav_init_valid ? vec(grav_init_world.normalized()) : string("null")) << "\n";
+    f << "gravity_direction: " << (grav_init_valid ? vec(Rl * grav_init_world.normalized()) : string("null")) << "\n";
+    if (level)
+    {
+        f << "# pcd_save.level_with_gravity：重力（水平にする前 " << vec(grav_init_world.normalized()) << "）を -z に重ねる回転を掛けた\n";
+        f << "leveling_R: [" << vec(Rl.row(0).transpose()) << ", " << vec(Rl.row(1).transpose()) << ", " << vec(Rl.row(2).transpose()) << "]\n";
+        f << "leveling_rotation_deg: " << Eigen::AngleAxisd(Rl).angle() * 180.0 / M_PI << "\n";
+    }
     f << "# 参考：保存した時点のフィルタの重力の推定（走行中に加速度のバイアスとともに動く）\n";
-    f << "gravity_direction_at_save: " << vec(g_end.normalized()) << "\n";
+    f << "gravity_direction_at_save: " << vec(Rl * g_end.normalized()) << "\n";
     f << "gravity_source: \"FAST-LIO IMU initialization (static mean acceleration)\"\n";
     f << "init_pos: " << vec(p_imu->init_pos) << "\n";
     const V3D rpy = p_imu->init_rot.eulerAngles(2, 1, 0).reverse() * 180.0 / M_PI;
@@ -705,18 +732,38 @@ void publish_odometry(const rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPt
     odomAftMapped.child_frame_id = body_frame;
     odomAftMapped.header.stamp = get_ros_time(lidar_end_time);
     set_posestamp(odomAftMapped.pose);
+    // 共分散：状態の並び（use-ikfom.hpp）は pos 0〜2，rot 3〜5，…，vel 12〜14，bg 15〜17．
+    // 以前は送った後に書き込み（1 スキャン遅れ，最初は 0），しかも pos と rot が入れ替わっていた．
+    // rot の誤差は機体座標系の右からの摂動（SO3::boxplus は x·Exp(δ)）なので，R·Σ·Rᵀ で world の軸に直す．
+    const auto P = kf.get_P();
+    const M3D R = state_point.rot.toRotationMatrix();
+    Eigen::Matrix<double, 6, 6> C;
+    C.block<3, 3>(0, 0) = P.block<3, 3>(0, 0);
+    C.block<3, 3>(0, 3) = P.block<3, 3>(0, 3) * R.transpose();
+    C.block<3, 3>(3, 0) = C.block<3, 3>(0, 3).transpose();
+    C.block<3, 3>(3, 3) = R * P.block<3, 3>(3, 3) * R.transpose();
+    // twist（child_frame_id = body の軸）：linear = Rᵀ·v_imu + ω×r．r は base_link の原点の IMU 座標系での位置で，
+    // extrinsic.base_to_imu が有効なら base_link の原点の速度（レバーアームの補正），無効なら r = 0 で IMU の速度．
+    // angular = ω（そのスキャンの IMU の角速度の平均 − bg）
+    const V3D v_body = R.transpose() * V3D(state_point.vel[0], state_point.vel[1], state_point.vel[2]);
+    const V3D lin = v_body + odom_omega.cross(lever_r_ib);
+    // twist の共分散：linear は Rᵀ·P_vv·R（ω×r の分は含めない），angular はジャイロのバイアスの分散（下限の目安）
+    Eigen::Matrix<double, 6, 6> Ct = Eigen::Matrix<double, 6, 6>::Zero();
+    Ct.block<3, 3>(0, 0) = R.transpose() * P.block<3, 3>(12, 12) * R;
+    Ct.block<3, 3>(3, 3) = P.block<3, 3>(15, 15);
+    for (int i = 0; i < 6; i++)
+        for (int j = 0; j < 6; j++)
+        {
+            odomAftMapped.pose.covariance[i * 6 + j] = C(i, j);
+            odomAftMapped.twist.covariance[i * 6 + j] = Ct(i, j);
+        }
+    odomAftMapped.twist.twist.linear.x = lin.x();
+    odomAftMapped.twist.twist.linear.y = lin.y();
+    odomAftMapped.twist.twist.linear.z = lin.z();
+    odomAftMapped.twist.twist.angular.x = odom_omega.x();
+    odomAftMapped.twist.twist.angular.y = odom_omega.y();
+    odomAftMapped.twist.twist.angular.z = odom_omega.z();
     pubOdomAftMapped->publish(odomAftMapped);
-    auto P = kf.get_P();
-    for (int i = 0; i < 6; i ++)
-    {
-        int k = i < 3 ? i + 3 : i - 3;
-        odomAftMapped.pose.covariance[i*6 + 0] = P(k, 3);
-        odomAftMapped.pose.covariance[i*6 + 1] = P(k, 4);
-        odomAftMapped.pose.covariance[i*6 + 2] = P(k, 5);
-        odomAftMapped.pose.covariance[i*6 + 3] = P(k, 0);
-        odomAftMapped.pose.covariance[i*6 + 4] = P(k, 1);
-        odomAftMapped.pose.covariance[i*6 + 5] = P(k, 2);
-    }
 
     geometry_msgs::msg::TransformStamped trans;
     trans.header.frame_id = world_frame;
@@ -909,6 +956,7 @@ public:
         this->declare_parameter<bool>("mapping.extrinsic_est_en", true);
         this->declare_parameter<bool>("pcd_save.pcd_save_en", false);
         this->declare_parameter<int>("pcd_save.interval", -1);
+        this->declare_parameter<bool>("pcd_save.level_with_gravity", false);   // true で保存する地図を重力で水平にする
         this->declare_parameter<vector<double>>("mapping.extrinsic_T", vector<double>());
         this->declare_parameter<vector<double>>("mapping.extrinsic_R", vector<double>());
         this->declare_parameter<vector<double>>("mapping.init_pos", vector<double>{0., 0., 0.});
@@ -928,6 +976,9 @@ public:
         this->declare_parameter<double>("localization.wait_motion_gyr_tol", 0.1);
         // 初期位置を与えた後，effct_feat_num がこれ以上のスキャンが ref_scans 回続いたら，重力とバイアスを基準値として保存する
         this->declare_parameter<int>("localization.ref_scans", 50);
+        // true なら最初の初期位置の roll・pitch を使わず，IMU の初期化中の加速度の平均と地図の重力（メタデータ．無ければ -z）から決める．
+        // yaw と位置は受け取った値．リセット（2 回目以降）では受け取った roll・pitch を使う
+        this->declare_parameter<bool>("localization.tilt_from_imu", false);
         this->declare_parameter<int>("localization.ref_min_effective", 100);
         // base_link→IMU の外部パラメータ（段階 0 の案 A）．既定は無効（従来どおり）
         this->declare_parameter<bool>("extrinsic.base_to_imu.enable", false);
@@ -980,6 +1031,7 @@ public:
         this->get_parameter_or<bool>("mapping.extrinsic_est_en", extrinsic_est_en, true);
         this->get_parameter_or<bool>("pcd_save.pcd_save_en", pcd_save_en, false);
         this->get_parameter_or<int>("pcd_save.interval", pcd_save_interval, -1);
+        this->get_parameter_or<bool>("pcd_save.level_with_gravity", pcd_level_with_gravity, false);
         this->get_parameter_or<vector<double>>("mapping.extrinsic_T", extrinT, vector<double>());
         this->get_parameter_or<vector<double>>("mapping.extrinsic_R", extrinR, vector<double>());
 
@@ -1091,6 +1143,7 @@ public:
                 this->get_parameter_or<double>("localization.wait_motion_acc_tol", wait_acc_tol_, 0.1);
                 this->get_parameter_or<double>("localization.wait_motion_gyr_tol", wait_gyr_tol_, 0.1);
                 this->get_parameter_or<int>("localization.ref_scans", ref_scans_, 50);
+                this->get_parameter_or<bool>("localization.tilt_from_imu", tilt_from_imu_, false);
                 this->get_parameter_or<int>("localization.ref_min_effective", ref_min_eff_, 100);
             }
             RCLCPP_INFO(this->get_logger(), "initial state: pos [%.4f %.4f %.4f], rpy [%.3f %.3f %.3f] deg, rotate gravity: %s",
@@ -1196,6 +1249,8 @@ public:
                 RCLCPP_INFO(this->get_logger(), "per-scan log: %s", scan_log.c_str());
             }
         }
+        pub_health_ = this->create_publisher<fast_lio::msg::Health>("/fast_lio/health", 20);
+        if (base_to_imu_en_) lever_r_ib = -R_base_imu_.transpose() * t_base_imu_;   // base_link の原点（IMU 座標系）
         if (loc_mode)
         {
             rclcpp::SubscriptionOptions main_opt;
@@ -1394,6 +1449,14 @@ private:
             double t_update_end = omp_get_wtime();
 
             /******* Publish odometry *******/
+            if (!Measures.imu.empty())
+            {
+                // ω：このスキャンの IMU（約 0.1 s 分）の角速度の平均 − bg．最後の 1 個だけだと歩行の振動がそのまま入り，
+                // |ω×r| が 1.5 m/s まで振れた（段階 3 の確認，2026/12/14）
+                V3D wsum = Zero3d;
+                for (const auto &m : Measures.imu) wsum += V3D(m->angular_velocity.x, m->angular_velocity.y, m->angular_velocity.z);
+                odom_omega = wsum / double(Measures.imu.size()) - V3D(state_point.bg[0], state_point.bg[1], state_point.bg[2]);
+            }
             publish_odometry(pubOdomAftMapped_, tf_broadcaster_);
 
             /*** add the feature points to map kdtree ***/
@@ -1406,6 +1469,17 @@ private:
                 scan_log_ << std::fixed << std::setprecision(3) << Measures.lidar_beg_time - first_lidar_time << " " << 1000.0 * (t5 - t0) << " "
                           << feats_undistort->points.size() << " " << feats_down_size << " " << effct_feat_num << "\n";
             if (loc_mode && pose_applied_ && !ref_valid_) update_reference();
+            {
+                fast_lio::msg::Health h;
+                h.header.stamp = get_ros_time(lidar_end_time);
+                h.header.frame_id = body_frame;
+                h.effct_feat_num = effct_feat_num;
+                h.res_mean_last = res_mean_last;
+                h.points_down = feats_down_size;
+                h.speed = V3D(state_point.vel[0], state_point.vel[1], state_point.vel[2]).norm();
+                h.proc_ms = 1000.0 * (t5 - t0);
+                pub_health_->publish(h);
+            }
             
             /******* Publish points *******/
             if (path_en)                         publish_path(pubPath_);
@@ -1484,6 +1558,19 @@ private:
     // 2 回目以降（リセット）：grav とバイアスを基準値（無ければ初期化直後の値）に戻し，vel = 0，共分散は初期値．
     void apply_initial_pose()
     {
+        if (tilt_from_imu_ && !pose_applied_)
+        {
+            // yaw（ZYX）だけ受け取った値を使い，roll・pitch は加速度計と地図の重力から
+            const double yaw = std::atan2(pending_R_(1, 0), pending_R_(0, 0));
+            const V3D up_base = R_base_imu_ * p_imu->init_mean_acc().normalized();
+            const V3D up_map = map_grav_valid_ ? V3D(-map_grav_dir_) : V3D(0, 0, 1);
+            const Eigen::Vector2d rp = rollPitchFromGravity(yaw, up_base, up_map);
+            const V3D given = RotMtoEuler(pending_R_) * 180.0 / M_PI;
+            pending_R_ = (Eigen::AngleAxisd(yaw, V3D::UnitZ()) * Eigen::AngleAxisd(rp[1], V3D::UnitY()) *
+                          Eigen::AngleAxisd(rp[0], V3D::UnitX())).toRotationMatrix();
+            RCLCPP_INFO(this->get_logger(), "localization.tilt_from_imu: roll %.3f pitch %.3f deg from the accelerometer (given %.3f %.3f deg, ignored), yaw %.3f deg",
+                        rp[0] * 180.0 / M_PI, rp[1] * 180.0 / M_PI, given.x(), given.y(), yaw * 180.0 / M_PI);
+        }
         const M3D R_mi = pending_R_ * R_base_imu_;
         const V3D p_mi = pending_R_ * t_base_imu_ + pending_t_;
         const M3D R0 = x_base_.rot.toRotationMatrix();
@@ -1678,6 +1765,7 @@ private:
     std::unique_ptr<tf2_ros::StaticTransformBroadcaster> static_tf_broadcaster_;
     rclcpp::Subscription<geometry_msgs::msg::PoseWithCovarianceStamped>::SharedPtr sub_init_pose_;
     rclcpp::Publisher<std_msgs::msg::String>::SharedPtr pub_state_;
+    rclcpp::Publisher<fast_lio::msg::Health>::SharedPtr pub_health_;
     string state_str_;
     std::ofstream scan_log_;
 
@@ -1685,7 +1773,7 @@ private:
     bool base_to_imu_en_ = false;
     M3D  R_base_imu_ = Eye3d;
     V3D  t_base_imu_ = Zero3d;
-    bool pose_pending_ = false, pose_applied_ = false;
+    bool pose_pending_ = false, pose_applied_ = false, tilt_from_imu_ = false;
     M3D  pending_R_ = Eye3d;
     V3D  pending_t_ = Zero3d;
     state_ikfom x_base_;                                          // IMU の初期化直後の状態

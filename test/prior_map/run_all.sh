@@ -4,3 +4,4 @@
 HERE=$(cd $(dirname $0); pwd); OUT=${1:?出力dir}
 $HERE/run_stage1.sh $OUT/stage1
 $HERE/run_stage2.sh $OUT/stage2
+$HERE/run_stage3.sh $OUT/stage3

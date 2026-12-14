@@ -99,10 +99,12 @@ message(STATUS "PCL: ${PCL_INCLUDE_DIRS}")
 
 set(msg_files
   "msg/Pose6D.msg"
+  "msg/Health.msg"
 )
 
 rosidl_generate_interfaces(${PROJECT_NAME}
   ${msg_files}
+  DEPENDENCIES std_msgs   # Health.msg が std_msgs/Header を使う
 )
 ament_export_dependencies(rosidl_default_runtime)
 

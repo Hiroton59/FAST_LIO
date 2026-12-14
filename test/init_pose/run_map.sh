@@ -22,6 +22,7 @@ sleep 3
 timeout 30 ros2 service call /map_save std_srvs/srv/Trigger > $NAME.save.log 2>&1
 kill -INT $RC; wait $RC
 kill -INT $FL; sleep 3; kill -9 $FL 2>/dev/null; wait $FL 2>/dev/null
+# prepare_map の --tf は環境変数 PREP_TF で替えられる（extrinsic.base_to_imu.enable で地図を作ったときは "0 0 0 0 0 0"）
 ros2 run guidedog_localization prepare_map $OUT/${NAME}_test.pcd $OUT/${NAME}_map.pcd --voxel 0.2 \
-  --tf 0.2992 0.0233 0.0545 0 15.00003507652495 0 | tail -1
+  --tf ${PREP_TF:-0.2992 0.0233 0.0545 0 15.00003507652495 0} | tail -1
 grep -E "extrinsic|gravity check|mount check|imu queue depth|\[stats\]" $NAME.fastlio.log | sed 's/.*\]: //'

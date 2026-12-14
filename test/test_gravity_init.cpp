@@ -117,3 +117,27 @@ TEST(GravityInit, GravityForNewPoseKeepsAlignment)
   EXPECT_NEAR(g.norm(), 9.809, 1e-9);
   EXPECT_GE(gravityAlignmentErrorDeg(R_new, grav0, kAccBag1), 10.0);
 }
+
+TEST(GravityInit, LevelingRotationKeepsYaw)
+{
+  // 地図の重力（bag 1 の map.yaml）を -z に重ねる回転：回転角は傾きと同じ，x 軸の向き（yaw）はほぼ変わらない
+  const V3D g(0.039913293, 0.003670608, -0.999196405);
+  const M3D Rl = levelingRotation(g);
+  EXPECT_LT(vectorAngleDeg(Rl * g, V3D(0, 0, -1)), 1e-6);
+  EXPECT_NEAR(Eigen::AngleAxisd(Rl).angle() * 180.0 / M_PI, vectorAngleDeg(g, V3D(0, 0, -1)), 1e-9);
+  const V3D fx = Rl * V3D::UnitX();
+  EXPECT_LT(std::fabs(std::atan2(fx.y(), fx.x()) * 180.0 / M_PI), 0.01);
+}
+
+TEST(GravityInit, RollPitchFromGravityOnLevelMap)
+{
+  // 地図が水平なら，向き yaw によらず roll・pitch は base の上向き（加速度計）の傾きそのもの
+  const M3D Rtilt = rpy(-0.6, 2.2, 0);
+  const V3D up_base = Rtilt.transpose() * V3D(0, 0, 1);
+  for (double yaw : {0.0, 90.0, -171.42})
+  {
+    const Eigen::Vector2d rp = rollPitchFromGravity(yaw * M_PI / 180.0, up_base, V3D(0, 0, 1));
+    EXPECT_NEAR(rp[0] * 180.0 / M_PI, -0.6, 1e-6);
+    EXPECT_NEAR(rp[1] * 180.0 / M_PI, 2.2, 1e-6);
+  }
+}

@@ -18,15 +18,16 @@ def write_pcd(p, x):
                  f'WIDTH {len(x)}\nHEIGHT 1\nVIEWPOINT 0 0 0 1 0 0 0\nPOINTS {len(x)}\nDATA binary\n').encode())
         f.write(np.ascontiguousarray(x, dtype=np.float32).tobytes())
 
-src, dst = sys.argv[1], sys.argv[2]
-assert os.path.abspath(src) != os.path.abspath(dst), '元の地図は上書きしない'
-x = read_pcd(src)
-d, _ = cKDTree(x).query(x, k=6)          # 自分自身 + 5 点
-bad = d[:, 5] > np.sqrt(5.0)
-for p, dd in zip(x[bad], d[bad, 5]):
-    print(f'除く: ({p[0]:.2f}, {p[1]:.2f}, {p[2]:.2f})  5 番目の近傍 {dd:.2f} m')
-write_pcd(dst, x[~bad])
-print(f'{len(x)} 点 -> {(~bad).sum()} 点（{bad.sum()} 点を除いた） -> {dst}')
-sy, dy = os.path.splitext(src)[0] + '.yaml', os.path.splitext(dst)[0] + '.yaml'
-if os.path.exists(sy):
-    shutil.copy(sy, dy); print(f'メタデータを写した: {dy}')
+if __name__ == '__main__':
+    src, dst = sys.argv[1], sys.argv[2]
+    assert os.path.abspath(src) != os.path.abspath(dst), '元の地図は上書きしない'
+    x = read_pcd(src)
+    d, _ = cKDTree(x).query(x, k=6)          # 自分自身 + 5 点
+    bad = d[:, 5] > np.sqrt(5.0)
+    for p, dd in zip(x[bad], d[bad, 5]):
+        print(f'除く: ({p[0]:.2f}, {p[1]:.2f}, {p[2]:.2f})  5 番目の近傍 {dd:.2f} m')
+    write_pcd(dst, x[~bad])
+    print(f'{len(x)} 点 -> {(~bad).sum()} 点（{bad.sum()} 点を除いた） -> {dst}')
+    sy, dy = os.path.splitext(src)[0] + '.yaml', os.path.splitext(dst)[0] + '.yaml'
+    if os.path.exists(sy):
+        shutil.copy(sy, dy); print(f'メタデータを写した: {dy}')
