@@ -9,6 +9,8 @@
 #  5. 既定値のまま：FAST-LIO（enable false，bag 1）の /Odometry と /cloud_registered が 5141bc5 と一致するか（OLD_REF があれば），
 #     guidedog の分離型（mode 既定）
 HERE=$(cd $(dirname $0); pwd); IP=$HERE/../init_pose; OUT=${1:?出力dir}; mkdir -p $OUT
+# 段階 5 のやり直しで localization.map_voxel の既定を 0 にした．この段階の結果（README）は旧既定 0.5 で得たので，0.5 に固定して走らせる
+export MAP_VOXEL=0.5 PRE_ARGS="-p localization.map_voxel:=0.5"
 echo "== 1. gtest"
 /home/hurolab/slam_ws/build/fast_lio/test_reset_state 2>&1 | grep -E "static drift|PASSED|FAILED|OK \]"
 /home/hurolab/slam_ws/build/fast_lio/test_gravity_init 2>&1 | grep -E "PASSED|FAILED"

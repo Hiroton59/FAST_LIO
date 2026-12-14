@@ -17,8 +17,10 @@ RC=$!
 python3 $HERE/rec3.py $OUT/${NAME}_rec3.npz --ros-args -p use_sim_time:=true > $NAME.rec3.log 2>&1 &
 R3=$!
 # & で起動した ros2 launch は SIGINT を無視するので，止めるときは SIGTERM を送る
+# MAP_VOXEL があれば FAST-LIO の localization.map_voxel を与える（段階 1〜5 の試験は 0.5．既定は 0）
+VOX=(); [ -n "$MAP_VOXEL" ] && VOX=(map_voxel:=$MAP_VOXEL)
 ros2 launch guidedog_localization raw_bag_fastlio_prior_map.launch.py bag:=$B/2/raw_1202_2015 map_path:=$MAP \
-  use_initial_pose_param:=true init_x:=$X init_y:=$Y init_yaw:=$YAW scan_log_path:=$OUT/${NAME}_scans.txt "$@" > $NAME.log 2>&1 &
+  use_initial_pose_param:=true init_x:=$X init_y:=$Y init_yaw:=$YAW scan_log_path:=$OUT/${NAME}_scans.txt "${VOX[@]}" "$@" > $NAME.log 2>&1 &
 LP=$!
 sleep 60    # bag 49.4 s ＋ 起動待ち 3 s ＋ 余裕
 kill -TERM $LP; wait $LP

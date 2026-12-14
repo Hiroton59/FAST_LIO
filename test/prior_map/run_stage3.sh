@@ -11,6 +11,8 @@
 #  4. 既定（enable false）で bag 1 を走らせる（改修前との比較は OLD_REF= で）
 set -e
 HERE=$(cd $(dirname $0); pwd); IP=$HERE/../init_pose; OUT=$1; mkdir -p $OUT
+# 段階 5 のやり直しで localization.map_voxel の既定を 0 にした．この段階の結果（README）は旧既定 0.5 で得たので，0.5 に固定して走らせる
+export MAP_VOXEL=0.5 PRE_ARGS="-p localization.map_voxel:=0.5"
 B=/home/hurolab/slam_ws/src/guidedog_localization/bag/20261202
 python3 $HERE/level_map.py $B/1/map_clean.pcd $B/1/map_level.pcd
 python3 $HERE/plane_normals.py $B/1/map_clean.pcd $B/1/map_level.pcd

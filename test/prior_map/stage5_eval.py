@@ -8,6 +8,10 @@
   stage5_eval.py status 走行_rec4.npz [外乱の秒]          status の遷移と，外乱からの秒数
   stage5_eval.py region 走行_rec4.npz x0                  試験 6：ロボットが x > x0 に入った時刻と最初の DEGRADED・LOST
   stage5_eval.py conv 基準_odom.csv ずらした_odom.csv ...  試験 3：基準の走行と同じ stamp で比べ，0.1 m・2° 以内に入って保った時刻と最後の 10 s の差
+  stage5_eval.py runs2 外乱なし_rec4.npz a.npz b.npz ...   段階 5 のやり直し 4a の決定性：1 回目と各回の差（全区間）と，戻った後の区間
+                                                         （2 回のうち遅い方が 0.1 m・2° 以内に戻って保った時刻の 5 s 後以降）の差
+  stage5_eval.py odombase 走行_rec4.npz                  slam.launch.py の確認：/odom_base の受け取りの途切れ（初めて出てから記録の終わりまで）
+  stage5_eval.py box 走行_rec4.npz xmin ymin              段階 5 のやり直し 6：ロボットが x > xmin かつ y > ymin にいた時刻と最初の DEGRADED・LOST
 """
 import json
 import re
@@ -104,3 +108,44 @@ elif cmd == 'region':
             print(f'  最初の {NAMES[code]}（4 s 以降）：{t:.2f} s' + (f'（入ってから {t - tin:+.2f} s）' if tin is not None else ''))
         else:
             print(f'  {NAMES[code]}：なし')
+elif cmd == 'runs2':
+    nom = np.load(args[0])['loc']
+
+    def rec_time(l):
+        a, b = pair(nom, l)
+        d = np.linalg.norm(a[:, 1:3] - b[:, 1:3], axis=1)
+        dr = np.degrees((R.from_quat(a[:, 4:8]) * R.from_quat(b[:, 4:8]).inv()).magnitude())
+        k = np.where((d > 0.1) | (dr > 2.0))[0]
+        if not len(k):
+            return a[0, 0]
+        return a[k[-1] + 1, 0] if k[-1] + 1 < len(a) else None
+    L = [np.load(f)['loc'] for f in args[1:]]
+    T = [rec_time(l) for l in L]
+    for k in range(1, len(L)):
+        a, b = pair(L[0], L[k])
+        d = np.linalg.norm(a[:, 1:4] - b[:, 1:4], axis=1)
+        out = f'{args[1]} vs {args[k + 1]}: 全区間 位置 RMS {np.sqrt((d ** 2).mean()) * 1000:.3f} mm，最大 {d.max() * 1000:.3f} mm'
+        if T[0] is None or T[k] is None:
+            out += '；戻らなかった回があるので戻った後の区間は出さない'
+        else:
+            t0 = max(T[0], T[k]) + 5.0; m = a[:, 0] >= t0
+            out += (f'；戻った後（{t0 - B:.2f} s 以降，{m.sum()} 個）位置 RMS {np.sqrt((d[m] ** 2).mean()) * 1000:.3f} mm，最大 {d[m].max() * 1000:.3f} mm'
+                    if m.any() else '；戻った後の区間が無い')
+        print(out)
+elif cmd == 'box':
+    d = np.load(args[0]); l = d['loc']; x0, y0 = float(args[1]), float(args[2]); st = d['status']
+    i = np.where((l[:, 1] > x0) & (l[:, 2] > y0))[0]
+    if len(i):
+        print(f'  ロボットが x > {x0} かつ y > {y0} にいた時刻（localization/odom）：{l[i[0], 0] - B:.2f}〜{l[i[-1], 0] - B:.2f} s')
+    else:
+        print(f'  ロボットは x > {x0} かつ y > {y0} に入らなかった（localization/odom）')
+    for code in (1, 2):
+        k = np.where((st[:, 1] == code) & (st[:, 0] - B > 4.0))[0]
+        print(f'  最初の {NAMES[code]}（4 s 以降）：' + (f'{st[k[0], 0] - B:.2f} s' if len(k) else 'なし'))
+elif cmd == 'odombase':
+    for f in args:
+        ob = np.load(f)['odom_base']
+        if not len(ob):
+            print(f'{f}: /odom_base を受け取っていない'); continue
+        t = ob[:, -1]; g = np.diff(t); k = g.argmax()
+        print(f'{f}: /odom_base {len(t)} 個，{t[0] - B:.2f}〜{t[-1] - B:.2f} s，受け取りの途切れ 最大 {g[k]:.3f} s（{t[k] - B:.2f} s）')

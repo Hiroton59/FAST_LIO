@@ -4,6 +4,8 @@
 # 決定的であること：FAST-LIO 単体で localization.initial_pose を使う試験（3，8）は 2 回で RMS 1 mm 以下，
 # NDT を通す試験（1，2，4，5，6）は 3 回走らせ，回どうしの差 RMS 0.05 m 以下．
 HERE=$(cd $(dirname $0); pwd); IP=$HERE/../init_pose; OUT=${1:?出力dir}; mkdir -p $OUT
+# 段階 5 のやり直しで localization.map_voxel の既定を 0 にした．この段階の結果（README）は旧既定 0.5 で得たので，0.5 に固定して走らせる
+export MAP_VOXEL=0.5 PRE_ARGS="-p localization.map_voxel:=0.5"
 B=/home/hurolab/slam_ws/src/guidedog_localization/bag/20261202
 M2=$B/1/map_level2.pcd
 E="python3 $HERE/stage5_eval.py"

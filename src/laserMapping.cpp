@@ -979,7 +979,7 @@ public:
         this->declare_parameter<string>("frames.body", "body");
         this->declare_parameter<bool>("localization.enable", false);
         this->declare_parameter<string>("localization.prior_map_path", "");
-        this->declare_parameter<double>("localization.map_voxel", -1.0);  // 負なら filter_size_map，0 なら間引かない
+        this->declare_parameter<double>("localization.map_voxel", 0.0);  // 既定 0：間引かない（段階 5 の判断）．負なら filter_size_map
         // 初期位置（map 座標系での base_link の姿勢 [x, y, z [m], roll, pitch, yaw [deg]]）．空なら /fast_lio/initial_pose を待つ
         this->declare_parameter<vector<double>>("localization.initial_pose", vector<double>());
         // 初期位置を待つ間に IMU が動きを検出したら WARN：|加速度| が静止中の平均の大きさから相対でこれを超えて外れる，
@@ -1791,7 +1791,7 @@ private:
         string path;
         double voxel = -1.0;
         this->get_parameter_or<string>("localization.prior_map_path", path, "");
-        this->get_parameter_or<double>("localization.map_voxel", voxel, -1.0);
+        this->get_parameter_or<double>("localization.map_voxel", voxel, 0.0);
         if (voxel < 0.0) voxel = filter_size_map_min;
         if (map_pub_en)
         {

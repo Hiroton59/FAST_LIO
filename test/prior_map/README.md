@@ -116,7 +116,7 @@ FAST-LIO の ikd-tree に事前地図を読み込んで固定し，毎スキャ�
 | `frames.body` | `"body"` | IMU の座標系の名前 |
 | `localization.enable` | `false` | true で事前地図を ikd-tree に読み込んで固定する |
 | `localization.prior_map_path` | `""` | 事前地図の PCD（map 座標系） |
-| `localization.map_voxel` | `-1.0` | 地図を間引く大きさ [m]．負なら `filter_size_map`（0.5），0 なら間引かない |
+| `localization.map_voxel` | `0.0`（段階 5 のやり直しで `-1.0` から変更） | 地図を間引く大きさ [m]．負なら `filter_size_map`（0.5），0 なら間引かない |
 
 `localization.enable` が true のとき：
 - 起動時に地図を読み込み，VoxelGrid で間引いて `ikdtree.Build` する（読めなければ FATAL を出して止まる）．
@@ -686,6 +686,102 @@ status は起動直後に 0.2 s DEGRADED（初期化の跳び）の後，終わ�
   TF も出し続けた（stop_tf_on: none）．実機では stop_tf_on と，経路追従が status を読む改修が要る．
 - **跳んだスキャンの TF**：stop_tf_on: degraded でも，跳んだ姿勢の TF が 1 回出る．止めるには FAST-LIO の中で跳びを見る必要がある（4c-4 の案と同じ所で判定できる）．
 
+## 段階 5 のやり直し（2026/12/14，利用者の判断）
+段階 5 の 4a・4b・6 を基準を決め直してやり直す．上の段階 5 の結果（4a の決定性の不合格を含む）は記録としてそのまま残す．
+
+### 5b-1. 元の 4a で，リセットを送ったときに FAST-LIO がすでに戻っていたか（測った結果，段階 5 の a1〜a3 を解析）
+試験 3 で FAST-LIO は位置 0.5 m・yaw 20° 以下のずれなら自力で戻ったので，元の外乱（+0.5 m・+15°）では，FAST-LIO が戻りかけているところにリセットが割り込んだ可能性があった．
+nom1 と同じ stamp で比べた誤差（外乱は 20.03 s）：
+
+| 走行 | guidedog がリセットを送った時刻 | 送る直前の誤差 | 送る前に 0.1 m・2° 以内に入ったか |
+|---|---|---|---|
+| a1 | 20.92 s（外乱から +0.89 s） | 1.393 m / 10.82° | 入っていない |
+| a2 | 21.07 s（+1.04 s） | 1.548 m / 11.34° | 入っていない |
+| a3 | 21.42 s（+1.39 s） | 1.789 m / 12.68° | 入っていない |
+
+外乱の後，誤差は 0.59 m（+0.1 s）→ 0.85 m（+0.2 s）→ 1.11 m（+0.4 s）→ 1.39 m（+0.7 s）と**広がり続けた**．歩行中（20 s）の +0.5 m・+15° では FAST-LIO は自力で戻っておらず，
+リセットは戻りかけている所に割り込んだのではない．静止中（4b，6 s）の同じ外乱では 0.70 s で自力で戻ったので，引き込みの範囲は静止中と歩行中で違う（考察，未確認：歩行中は動きの予測の誤差が加わる）．
+
+### 5b-2. 判定基準（走らせる前に決めたもの）
+共通：1 倍速，bag 2，map_level2，`stop_tf_on:=degraded`，`localization.map_voxel` は新しい既定（0，間引かない．利用者の判断：段階 1 で間引かないほうが分離型との差が小さく（yaw の差の最大 0.79° → 0.47°），処理時間の差は 0.2 ms 程度）．`run_stage5b.sh`．
+「正しい姿勢」は**同じ設定（map_voxel 0）の外乱なしの統合型の走行（n1）の localization/odom を同じ stamp で比べたもの**．
+外乱は試験 3 で FAST-LIO が自力で戻らなかった大きさにする：**+1.0 m・+30°（境目の近く）と +1.5 m・+60°**．
++1.5 m・+60° の静止中（4b）は，段階 5 の「4b 追加の測定」ですでに一度見ている（リセットが働き，gravity_check 0.351°，1.80 s で戻った）．
+
+| # | 試験 | 判定基準 |
+|---|---|---|
+| 4a | 歩行中のリセット（`reset.require_stationary:=false`，20 s に外乱．外乱 2 通り × 3 回） | LOST を検知し，**外乱から 10 s 以内に正しい姿勢（0.1 m・2° 以内）に戻り以降保つ**．**リセットの 5 s 後に推定した重力と地図の重力の差 1° 以下**（FAST-LIO のログ `reset +5.0 s`，guidedog が送ったリセットの分）．6 回すべて |
+| 4a の決定性 | 同じ外乱の 3 回の回どうしの差（全区間） | **RMS 0.05 m 以下**（外乱ごとに，1 回目と 2・3 回目）．あわせて，戻った後の区間（2 回のうち遅い方が正しい姿勢に戻った時刻の 5 s 後以降）の差を「測定のみ」で出す |
+| 4b | 静止中のリセット（既定 `reset.require_stationary:=true`，6 s に外乱．外乱 2 通り × 3 回） | **静止区間の中でリセットが行われ**（guidedog が /fast_lio/initial_pose を送った時刻 < 12.45 s），正しい姿勢（0.1 m・2° 以内）に戻り以降保つ．**リセット直後の gravity_check 1° 以下**．6 回すべて |
+| 6 | 周回の途中だけを地図から消す（下の図．`reset.require_stationary:=false`，3 回） | 地図の外に出たことを **DEGRADED または LOST として検知**し，**地図の中に戻った後に正しい姿勢（0.1 m・2° 以内）に戻り以降保つ**（bag の終わりまで）．記録：検知の時刻，リセットの時刻，戻った時刻 |
+| 4a・4b・6 共通 | | 記録：外乱から DEGRADED まで・LOST まで・回復までの時間，DEGRADED の理由，TF が途切れた時間 |
+| map_voxel | 既定を 0 にした FAST-LIO の地図作成モード（enable false，bag 1） | /Odometry と /cloud_registered が改修前（5141bc5）と**ビット単位で一致** |
+
+**試験 6 の地図（map_level2_ne）**：map_level2 から **x > 0.5 かつ y > 0.5 の点（z はすべて）を除く**（2576 点，20.1 %）．
+bag 2 は出発点 (−1.45, −0.05) から西 → 北の廊下 → 東 → 南 → 出発点に戻る周回で，ロボットがこの範囲にいるのは **24.5〜29.2 s**（周回の途中の北東の角）．
+出発点（初期化のスキャンの位置）は範囲の外で 2.0 m 離れており，周回の終わりの区間（30〜49 s，y < 0.5 の南側）と，その区間から見える南側と西側の壁は残る．
+段階 5 の half（x > −0.47，50.3 %）は初期化が一致率 0.74 で失敗し，cut1（x > 1.0，36.9 %）は初期化が成功したので，それより除く点が少ないこの範囲なら初期化は通ると見込む（未確認）．
+
+![試験 6 の地図](fig/stage5b_test6_map.png)
+
+### 5b-3. slam.launch.py への組み込み（guide_dog_robot，feature/prior-map-localization）
+- 引数 `localization_mode`（`mapping` / `prior_map`，既定 `mapping`）．`mapping` は変更前と同じものを起動する（`OpaqueFunction` で変更前と同じ Node を返す）．
+- `prior_map`：FAST-LIO（`localization.enable`，`extrinsic.base_to_imu.enable`，`extrinsic.publish_static_tf`）と guidedog_localization（`mode: fastlio_prior_map`）を起動．
+  静的 TF map→camera_init と body→base_link（static_transform_publisher）は起動しない．TF は map→body（FAST-LIO）と body→base_link・body→livox_frame（FAST-LIO の静的 TF）．
+  既定：`stop_tf_on:=degraded`，`reset_require_stationary:=true`（実機向けの安全側），`map_path` は map_level2，`map_voxel:=0.0`．base_odom_node は同じノード（`use_sim_time` だけ渡す）．
+- bag で試すための引数：`use_livox_driver`（既定 true），`use_sim_time`（既定 false），`use_initial_pose_param`・`init_x`・`init_y`・`init_yaw`．RViz は `localization_rviz`
+  （launch の引数は include した launch と共有されるので，mapping.launch.py の `rviz` と同じ名前にしない）．
+- guidedog_localization は slam_ws にあるので，prior_map のときは slam_ws の setup.bash も source する（package.xml には足していない）．
+
+判定基準（走らせる前に決めたもの）：
+
+| 確認 | 判定基準 |
+|---|---|
+| mapping が変更前と同じか（`check_slam_mapping.sh`） | 変更前（main）と変更後を起動し，子プロセスのコマンド行（launch の一時パラメータファイルはその中身）が**すべて同じ** |
+| prior_map の TF（`run_slam4.sh`，`tf_graph_check.py`） | **子のフレームごとに親が 1 つ**，同じ組が /tf と /tf_static の両方に無い，map→camera_init が無い |
+| prior_map の結果（bag 2 を Livox ドライバの代わりに再生，3 回） | raw_bag_fastlio_prior_map.launch.py の同じ設定の走行（5b-2 の n1：stop_tf_on degraded，静止を待つ，map_voxel 0）と比べ，localization/odom の**位置の差 RMS 0.05 m 以下**（決定性の基準と同じ），LOST 0 回，初期化の yaw の差 5° 以内 |
+| base_odom_node と経路追従（同じ 3 回．bag の開始から 14 s に ~/start） | /odom_base が出続ける（初めて出てから bag の終わりまでの受け取りの途切れ 0.5 s 未満），追従が始まり，**bag の終わりまで「pose lost」と「stop:」が出ない** |
+
+### 5b-4. 試験の結果（`run_stage5b.sh`，2026/12/14，測った結果）
+判定は 5b-2・5b-3 の基準（走らせる前に決めたもの）による．
+
+| # | 結果 | 判定 |
+|---|---|---|
+| map_voxel | 既定 0 の FAST-LIO（地図作成モード，bag 1）：/Odometry の csv が改修前（5141bc5）と `cmp` で一致，/cloud_registered（34410 点）も一致 | **合格** |
+| 外乱なし（基準 n1，map_voxel 0） | 3 回とも LOST 0 回，初期化の yaw の差 −0.157°．回どうしの差 RMS 0.900 mm，最大 12.3 mm（段階 5 の map_voxel 0.5 では 0.005 mm．違いの原因は調べていない）．分離型との差（測定のみ）：xy RMS 0.0167 m，最大 0.0464 m，yaw 最大 0.56°（段階 5 の 0.5 では 0.0189 m・0.71°） | 記録 |
+| 4a（+1.0 m・+30°） | 3 回とも：DEGRADED +0.14〜+0.19 s（姿勢の跳び），**LOST +0.56〜+0.79 s**，リセットは局所（今の FAST-LIO の姿勢）で一致率 0.88〜0.96・差 0.38〜0.47．**0.1 m・2° 以内に戻って保ったのは外乱から 1.20〜1.40 s**．**リセットの 5 s 後の重力の差 0.082〜0.389°** | **合格** |
+| 4a（+1.5 m・+60°） | 3 回とも：DEGRADED +0.19〜+0.29 s，**LOST +0.71〜+0.79 s**．局所（今の FAST-LIO の姿勢）は一致率 0.53〜0.55・差 0.01〜0.03 で不合格，局所（最後に OK だった姿勢）が一致率 0.88〜0.95 で合格．**戻って保ったのは外乱から 1.40〜1.90 s**．**5 s 後の重力の差 0.325〜0.408°** | **合格** |
+| 4a の決定性 | +1.0 m・+30°：1 回目との差 RMS **78.8・117.3 mm**（最大 1.20 m）．+1.5 m・+60°：**260.2 mm**・0.000 mm．戻った後の区間（測定のみ）：RMS 0.69〜1.40 mm，最大 2.2〜6.4 mm | **不合格**（RMS 0.05 m 以下） |
+| 4b（+1.0 m・+30°） | 3 回とも：DEGRADED +0.11〜+0.21 s，LOST +0.51〜+0.84 s，**静止中のリセット**（静止 5.45〜5.77 s，生のスキャン 20 個），局所（今の FAST-LIO の姿勢）一致率 0.93．**送った時刻 7.07〜7.67 s（< 12.45 s）**，戻って保ったのは外乱から 1.10〜1.70 s．**リセット直後の gravity_check 0.237〜0.269°** | **合格** |
+| 4b（+1.5 m・+60°） | 3 回とも：DEGRADED +0.11〜+0.26 s，LOST +0.76〜+0.89 s，静止中のリセット，局所（今の FAST-LIO の姿勢）は一致率 0.63 で不合格，局所（最後に OK だった姿勢）一致率 0.93．**送った時刻 7.82〜8.50 s**，戻って保ったのは 1.80〜2.50 s．**gravity_check 0.326〜0.351°** | **合格** |
+| 4b の回どうしの差（判定しない） | +1.0 m・+30°：171.4 mm・171.4 mm（2・3 回目は同じ）．+1.5 m・+60°：0.000 mm・247.3 mm．LOST になる時刻（検査の時刻）が回ごとに違い，リセットの時刻も 0.6 s 程度違う | 記録 |
+| 6 | 3 回とも初期化は成功（yaw の差 −0.107°）．**DEGRADED 21.17〜21.39 s**（NDT の検査），LOST はその 0.40 s 後．ロボットが範囲に入るのは 24.53 s で，**入る 3.1〜3.4 s 前に検知**．歩行中のリセットは局所・全周とも一致率 0.56〜0.64 で検査を通らず，**リセットしなかった**（LOST のまま）．FAST-LIO は自分で正しい姿勢を保ち（外乱なしの走行との差 最大 0.129 m / 1.35°，25.23〜25.63 s だけ 0.1 m を超えた），**25.73 s 以降は 0.1 m・2° 以内を bag の終わりまで保った**．範囲を出たのは 29.23 s，**検査に続けて合格して LOST → OK に戻ったのは 30.27〜30.37 s**．TF は 9.0〜9.2 s 止まった（stop_tf_on: degraded）．回どうしの差 RMS 1.96 mm | **合格**（検知した，範囲を出た後に正しい姿勢を保った）．ただしリセットで戻ったのではない |
+| TF（stop_tf_on: degraded） | 4a：外乱を反映したスキャン（20.133 s）の TF が 1 回出てから 3.0〜4.0 s 途切れた．4b：6.132 s の後 3.2〜4.5 s 途切れた | 記録 |
+
+**考察（未確認）**
+- **4a の決定性**：外乱を大きくしても，回どうしの差は外乱から戻るまでの区間だけにあり，戻った後は 1〜6 mm．どのスキャンでリセットを送るかが，guidedog の検査とリセットの処理時間（別スレッド，壁時計）で決まるため．
+  +1.5 m・+60° の 1 回目と 3 回目は同じスキャンでリセットし，差は 0 だった．全区間を基準にする限り，歩行中のリセットはこの基準を満たせない．
+- **試験 6**：地図を 20 % 消しても FAST-LIO は残った地図で正しく追えており，LOST は「地図と合わない点が多い」ことの検知で，姿勢が外れたことの検知ではなかった．
+  リセットが検査を通らなかった（一致率 0.56〜0.64）のは，地図の無い所のスキャンを使ったためで，誤った姿勢を送らなかったのは正しい動き．
+  一方で TF が 9 s 止まり，その間ロボットは止まる（stop_tf_on: degraded）．地図が無い場所を通る経路では，この止まり方が実用上の問題になりうる．
+- 試験 6 は「FAST-LIO が外れた後にリセットで戻る」場面は試せていない（外れなかったため）．
+- 外乱なしの回どうしの差（0.9 mm）：n2・n3 と 5b-5 の s1〜s3 は互いに同じで，n1 だけが違う（2 通りの結果に分かれる）．
+
+### 5b-5. slam.launch.py の確認の結果（`run_slam_check.sh`，測った結果）
+
+| 確認 | 結果 | 判定 |
+|---|---|---|
+| mapping が変更前と同じか | 変更前（main）と変更後で，子プロセス（livox_ros_driver2_node，fastlio_mapping，rviz2，static_transform_publisher ×2，base_odom_node）のコマンド行と一時パラメータファイルの中身がすべて同じ．launch のログの起動・終了の行も同じ（この PC には LiDAR と画面が無いので，どちらも Livox ドライバは「Init lds lidar fail」，rviz2 は終了コード −6） | **合格** |
+| prior_map の TF | 3 回とも：/tf は map→body だけ（laser_mapping），/tf_static は body→base_link・body→livox_frame だけ（laser_mapping）．**子ごとに親は 1 つ，/tf と /tf_static の重なりなし，map→camera_init なし**．（guidedog_localization も /tf の publisher を持つが，組は出していない） | **合格** |
+| prior_map の結果 | 3 回とも LOST 0 回，初期化の yaw の差 −0.157°．raw_bag_fastlio_prior_map.launch.py の n1 との差：**位置 RMS 0.900 mm**，最大 12.3 mm，回転 最大 0.066°（n1 と n2・n3 の差と同じ） | **合格** |
+| base_odom_node と経路追従 | 3 回とも：/odom_base 463 個（3.17〜49.37 s），**受け取りの途切れ 最大 0.300〜0.325 s**．~/start は 14.02 s に成功，**「pose lost」0 回，「stop:」0 回**，bag の終わりまで追従の周期の出力が続いた | **合格** |
+
+**試験の途中で見つけた誤り（測った結果）**：`run_fl4.sh` が終わった後に残ったノードを止める所で，追従ノードのプロセス名を `trajectory_tra` としていたが，
+実際の comm は `trajectory_trac`（15 文字）で，**追従ノードが止まらず残っていた**（段階 4 とそのやり直しの `stop_tf_on:=lost` の走行で起動した 5 個が約 3 時間）．
+`run_fl4.sh`・`run_slam4.sh` を直し，残っていたノードを止めてから 5b-5 をやり直した（上の表はやり直した結果．最初の走行では ~/start に古いノードが「already running」と答えた）．
+段階 5・5b の走行は追従ノードも base_odom_node も起動せず /odom_base が無かったので，残っていたノードは何も受け取らず，試験用のトピック /stage4_test/sport_request 以外に出すものもない．
+自己位置推定への影響は CPU と DDS の探索の分だけと考える（未確認）．段階 4 の `stop_tf_on:=lost` の結果は，その走行で起動したノードのログから読んだもの．
+
 ## 地図と経路の座標（2026/12/14 の判断）
 - 以降の段階と試験は map_level2 を使う．
 - **今後使う地図を 1 つに決め，経路はその地図の座標で定義すること．** 地図を作り直すと座標が少し変わる：
@@ -695,6 +791,8 @@ status は起動直後に 0.2 s DEGRADED（初期化の跳び）の後，終わ�
 - 閾値はすべて bag 2（2026/12/02，1 か所，1 日）だけから決めた暫定値（guidedog の `check.*`，`check.fl.*`，`reset.*`，FAST-LIO の `localization.*`）．
   別の日・別の場所の bag で見直す．
 - 経路追従（go2_trajectory_tracker）が /localization/status を読んで止まるようにする（範囲外．段階 0 の判断 6）．
+- **stop_tf_on: degraded でも，跳んだスキャンの TF が 1 回だけ出てから止まる**（段階 5 の TF の記録）．経路追従は一度だけ誤った姿勢を受け取る．
+  status は guidedog が跳びを見てから決めるため．止めるには FAST-LIO の中で跳びを見る必要がある（4c-4 の案と同じ所で判定できる）．
 - 加速度のバイアスを別の日の bag で再評価する（3b-4 の y の不合格（判定保留））．較正用に，静止 30 s とその場での旋回を数回含む走行を録る．
 - 分離型（mode 既定）で，/Odometry の pose.covariance を座標系を直さずに /localization/odom に写している（3b-6）．今は読むノードが無いので直していない．
   使うノードができたら，map・base_link の軸に直す．

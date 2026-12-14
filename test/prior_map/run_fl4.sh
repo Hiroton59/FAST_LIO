@@ -18,7 +18,7 @@ source /opt/ros/humble/setup.bash; source /home/hurolab/slam_ws/install/setup.ba
 export ROS_DOMAIN_ID=${ROS_DOMAIN_ID_TEST:-79} ROS_LOCALHOST_ONLY=1
 # lo はマルチキャストできないので CycloneDDS の参加者の番号が既定の上限で足りなくなる（追従の試験はノードが多い）．試験の間だけ上限を上げる
 export CYCLONEDDS_URI=${CYCLONEDDS_URI:-'<CycloneDDS><Domain><Discovery><ParticipantIndex>auto</ParticipantIndex><MaxAutoParticipantIndex>60</MaxAutoParticipantIndex></Discovery></Domain></CycloneDDS>'}
-for x in fastlio_mapping localization_no base_odom_node trajectory_tra; do
+for x in fastlio_mapping localization_no base_odom_node trajectory_trac; do
   if pgrep -x $x >/dev/null; then echo "前回のノードが残っています: $x"; exit 1; fi
 done
 mkdir -p $OUT; cd $OUT
@@ -52,15 +52,17 @@ PY
   EXTRA+=($!)
 fi
 # & で起動した ros2 launch は SIGINT を無視するので，止めるときは SIGTERM を送る
+# MAP_VOXEL があれば FAST-LIO の localization.map_voxel を与える（段階 1〜5 の試験は 0.5．既定は 0）
+VOX=(); [ -n "$MAP_VOXEL" ] && VOX=(map_voxel:=$MAP_VOXEL)
 ros2 launch guidedog_localization raw_bag_fastlio_prior_map.launch.py bag:=$B/2/raw_1202_2015 map_path:=$MAP \
-  use_initial_pose_param:=true init_x:=-1.45 init_y:=-0.05 init_yaw:=-2.988 scan_log_path:=$OUT/${NAME}_scans.txt "$@" > $NAME.log 2>&1 &
+  use_initial_pose_param:=true init_x:=-1.45 init_y:=-0.05 init_yaw:=-2.988 scan_log_path:=$OUT/${NAME}_scans.txt "${VOX[@]}" "$@" > $NAME.log 2>&1 &
 LP=$!
 sleep 60    # bag 49.4 s ＋ 起動待ち 3 s ＋ 余裕
 kill -TERM $LP; wait $LP
 kill -INT $R4; wait $R4
 for p in "${EXTRA[@]}"; do kill -TERM $p 2>/dev/null; wait $p 2>/dev/null; done   # & で起動したものは SIGINT を無視する
 sleep 2
-for x in fastlio_mapping localization_no base_odom_node trajectory_tra; do
+for x in fastlio_mapping localization_no base_odom_node trajectory_trac; do
   for p in $(pgrep -x $x); do kill -9 $p 2>/dev/null; echo "killed leftover $x $p"; done
 done
 for p in $(pgrep -x ros2); do grep -q "bag.play" /proc/$p/cmdline 2>/dev/null && kill -9 $p && echo "killed leftover $p"; done
