@@ -5,8 +5,8 @@
 # true だと終了時に FAST_LIO/PCD/scans.pcd も書く（config/mid360.yaml の既定と同じ動き）．
 # 使い方: run_map.sh 出力dir 名前 [追加の -p 引数...]   出力: 名前_test.pcd，名前_map.pcd，名前_odom.csv
 HERE=$(cd $(dirname $0); pwd); OUT=$1; NAME=$2; shift 2; EXTRA=("$@")
-BAG=${BAG:-/home/hurolab/slam_ws/src/guidedog_localization/bag/20261202/1/raw_1202_2012}
-source /opt/ros/humble/setup.bash; source /home/hurolab/slam_ws/install/setup.bash
+BAG=${BAG:-${GUIDEDOG_DATA:-$HOME/guidedog_data}/bag/20261202/1/raw_1202_2012}
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../guidedog_env.sh"
 export ROS_DOMAIN_ID=${ROS_DOMAIN_ID:-77} ROS_LOCALHOST_ONLY=1
 CFG=$(ros2 pkg prefix fast_lio)/share/fast_lio/config/mid360.yaml
 if pgrep -x fastlio_mapping >/dev/null; then echo "fastlio_mapping が既に動いています"; exit 1; fi

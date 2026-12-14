@@ -11,10 +11,10 @@
 # 起動前に前回のノードが残っていないかを確かめる．終了後に残ったノードは PID で止める．
 HERE=$(cd $(dirname $0); pwd)
 OUT=$1; NAME=$2; shift 2
-B=${BAGDIR:-/home/hurolab/slam_ws/src/guidedog_localization/bag/20261202}
+B=${BAGDIR:-${GUIDEDOG_DATA:-$HOME/guidedog_data}/bag/20261202}
 MAP=${MAP:-$B/1/map_level2.pcd}
-GO2ODOM=${GO2ODOM:-/tmp/claude-1000/s/608590407479/scratchpad/go2odom/install}
-source /opt/ros/humble/setup.bash; source /home/hurolab/slam_ws/install/setup.bash
+GO2ODOM=${GO2ODOM:-${GO2_WS:-$HOME/go2_mpc_ws}/install}
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../guidedog_env.sh"
 export ROS_DOMAIN_ID=${ROS_DOMAIN_ID_TEST:-79} ROS_LOCALHOST_ONLY=1
 # lo はマルチキャストできないので CycloneDDS の参加者の番号が既定の上限で足りなくなる（追従の試験はノードが多い）．試験の間だけ上限を上げる
 export CYCLONEDDS_URI=${CYCLONEDDS_URI:-'<CycloneDDS><Domain><Discovery><ParticipantIndex>auto</ParticipantIndex><MaxAutoParticipantIndex>60</MaxAutoParticipantIndex></Discovery></Domain></CycloneDDS>'}
@@ -30,7 +30,7 @@ if [ "${TRACKER_T:-0}" != "0" ]; then
   ( source $GO2ODOM/setup.bash; exec ros2 run guidedog_odometry base_odom_node --ros-args -p use_sim_time:=true ) > $NAME.base_odom.log 2>&1 &
   EXTRA+=($!)
   ( source /home/hurolab/unitree_ros2/cyclonedds_ws/install/setup.bash   # unitree_api（追従の要求の型）
-    source /home/hurolab/go2_mpc_ws/install/setup.bash
+    source $GO2_WS/install/setup.bash
     exec ros2 run go2_trajectory_tracker trajectory_tracker_node --ros-args -p use_sim_time:=true \
       -p pose_source:=odom -p odom_topic:=/odom_base -p request_topic:=/stage4_test/sport_request \
       -p safety.pose_timeout:=0.5 -p trajectory.length:=100.0 \

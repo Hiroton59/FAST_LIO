@@ -9,8 +9,8 @@ HERE=$(cd $(dirname $0); pwd)
 OUT=$1; NAME=$2; POS=$3; RPY=$4; RG=$5; RATE=${6:-0.5}
 # 環境変数 PRE_ARGS の -p 引数を追加の引数の前に入れる（後に書いた -p が優先される）
 if [ $# -ge 6 ]; then shift 6; else set --; fi; EXTRA=($PRE_ARGS "$@")
-BAG=${BAG:-/home/hurolab/slam_ws/src/guidedog_localization/bag/20261202/1/raw_1202_2012}
-source /opt/ros/humble/setup.bash; source /home/hurolab/slam_ws/install/setup.bash
+BAG=${BAG:-${GUIDEDOG_DATA:-$HOME/guidedog_data}/bag/20261202/1/raw_1202_2012}
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../guidedog_env.sh"
 export ROS_DOMAIN_ID=${ROS_DOMAIN_ID:-77} ROS_LOCALHOST_ONLY=1
 CFG=$(ros2 pkg prefix fast_lio)/share/fast_lio/config/mid360.yaml
 if pgrep -x fastlio_mapping >/dev/null; then echo "fastlio_mapping が既に動いています"; exit 1; fi

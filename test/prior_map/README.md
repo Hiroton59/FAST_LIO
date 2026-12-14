@@ -3,6 +3,56 @@
 FAST-LIO の ikd-tree に事前地図を読み込んで固定し，毎スキャン事前地図に合わせる．guidedog_localization の NDT は
 初期位置合わせ・破綻時の再初期化・低頻度の監視に使う．以下，「測った結果」と「推測（未確認）」を分けて書く．
 
+## まとめ（段階 0〜5，2026/12/14）
+**構成**（実機は guide_dog_robot の `slam.launch.py localization_mode:=prior_map`）
+```
+/livox/lidar, /livox/imu → FAST-LIO（ikd-tree に事前地図を固定）── TF map→body，/Odometry，/fast_lio/health
+                              │  静的 TF body→base_link，body→livox_frame（extrinsic.publish_static_tf）
+                              ↑ /fast_lio/initial_pose（初期化・リセット）        ↓ /cloud_registered，/Odometry，/livox/lidar
+                           guidedog_localization（fastlio_prior_map）：静止中の NDT で初期化，1 Hz（異常時 5 Hz）の検査，
+                              LOST で探索してリセット → /localization/status（OK / DEGRADED / LOST），localization/odom
+base_odom_node：TF map→base_link → /odom_base → go2_trajectory_tracker
+```
+FAST-LIO は /localization/status を読み，stop_tf_on に当たる status の間は TF map→body を止める．重力とバイアスの控えは FAST-LIO が持つ．
+
+**実機向けの推奨値**（slam.launch.py の prior_map の既定）：`stop_tf_on: degraded`，`reset.require_stationary: true`，`localization.map_voxel: 0`，
+地図は map_level2（guide_dog_robot の `guidedog_localization/maps/map_level2.pcd`，重力の向きは `.yaml`）．初期化は静止して起動し，失敗したら RViz の 2D Pose Estimate．
+
+**試験の結果**（bag 2，1 倍速．詳細は各段階の節）
+
+| 項目 | 結果 | 判定 |
+|---|---|---|
+| 既定値（enable false）の出力が改修前と同じ（1-4，2-5，3-5，4c-5，5b） | /Odometry・/cloud_registered がビット単位で一致 | 合格 |
+| 初期位置の受け取り（2-3） | 届く時刻・パラメータ／トピックによらず RMS 1 mm 以下 | 合格 |
+| 地図の水平（3b-3） | map_level2 の床・天井 0.17°・0.16° | 合格 |
+| 加速度のバイアス（3b-4） | y が地図作成の終わりと 0.066 m/s² 違う（基準 0.03） | 不合格（判定保留）：平らな床では y の可観測性が低い（未確認） |
+| twist の補正（3-2） | 旋回中の RMS 0.179 m/s（補正なし 0.362） | 合格 |
+| 1 分離型との比較（5，5b） | xy RMS 0.017〜0.019 m，最大 0.046〜0.052 m | 合格 |
+| 2 初期化（5） | yaw の差 −0.157°，LOST 0 回 | 合格 |
+| 3 FAST-LIO 単体の収束範囲（5） | 0.5 m・20° までは戻る，1 m・30° 以上は発散 | 測定のみ |
+| 4a 歩行中のリセット（5b） | +1.0 m・+30°，+1.5 m・+60° で 1.2〜1.9 s で戻る，重力の差 0.08〜0.41° | 合格 |
+| 4a の決定性（5，5b） | 全区間 RMS 79〜260 mm（戻った後は 0.7〜1.4 mm） | **不合格**：既知の制約（下） |
+| 4b 静止中のリセット（5b） | 静止区間の中で 7.1〜8.5 s にリセット，gravity_check 0.24〜0.35° | 合格（段階 5 の +0.5 m・+15° は FAST-LIO が自分で戻り不合格） |
+| 5 壁を消す，7 静止中の揺れ（5） | 最大 0.018 m / 0.79°，yaw の標準偏差 0.10° | 測定のみ |
+| 6 地図の一部が無い（5b） | 入る 3.1〜3.4 s 前に検知，出た後は正しい姿勢を保った（リセットでなく FAST-LIO が保った） | 合格（段階 5 の切り方は初期化が失敗し不合格：試験の設計の誤り） |
+| 8 処理時間（5） | 平均 2.2〜2.4 ms（元 2.32 ms），最大 3.5 ms 以下 | 合格 |
+| 9 gtest（4，5） | 全件 | 合格 |
+| slam.launch.py（5b-5） | mapping は変更前と同じ，prior_map の TF の二重なし，raw_bag の launch と RMS 0.9 mm，追従が止まらない | 合格 |
+
+**暫定値**（すべて bag 2（2026/12/02，1 か所，1 日）だけから決めた）：guidedog の `check.init_min_inlier_ratio` 0.75・`init_min_margin` 0.1・`init_max_tilt_diff_deg` 2.0，
+`check.fl.*`（`min_effective_degraded` 100，`jump_translation` 0.3 m，`jump_rotation_deg` 25，`min_inlier_ratio` 0.75，`max_correction_*` 0.2 m・3°，`lost_after_failures` 3），
+`reset.*`（`motion_acc_tol`・`motion_gyr_tol` 0.1，`stationary_duration` 2 s，`max_speed` 1.5 m/s），FAST-LIO の `localization.wait_motion_*_tol` 0.1．
+見直しに要るデータ：別の日・別の場所（廊下の長い所，開けた所，人の多い所）の走行，静止 30 s とその場の旋回を含む較正用の走行，実機で誤って止まった・見失った場面の記録．
+
+**次にやるべきこと**（詳細は末尾の「次にやるべきこと」）：実機の NUC での走行（誤って止まった回数，地図が無くかつ外れる場面），較正用の bag，
+経路追従が /localization/status を読む改修，跳んだスキャンの TF が 1 回出る件，閾値の見直し．
+
+**既知の制約**：歩行中のリセットは決定的でない（5b-4 の後の「既知の制約」）．stop_tf_on: degraded でも跳んだスキャンの TF が 1 回出る．
+地図の無い場所では位置が正しくても TF が止まる（経路は地図の中に限る前提では正しい動きとする）．
+
+**データとスクリプトの場所**：bag と試験用の地図は `$GUIDEDOG_DATA`（既定 `~/guidedog_data/bag/20261202/`），guidedog_localization は
+guide_dog_robot（go2_mpc_ws）．スクリプトは `test/guidedog_env.sh` でワークスペースを source する．全試験のやり直しは `run_all.sh 出力dir`．
+
 ## 段階 0：設計（コードは変更していない，2026/12/14）
 
 ### 0-1. 外部パラメータ（base_link→IMU）を 1 か所に持つ
@@ -782,6 +832,42 @@ bag 2 は出発点 (−1.45, −0.05) から西 → 北の廊下 → 東 → 南
 段階 5・5b の走行は追従ノードも base_odom_node も起動せず /odom_base が無かったので，残っていたノードは何も受け取らず，試験用のトピック /stage4_test/sport_request 以外に出すものもない．
 自己位置推定への影響は CPU と DDS の探索の分だけと考える（未確認）．段階 4 の `stop_tf_on:=lost` の結果は，その走行で起動したノードのログから読んだもの．
 
+## 既知の制約（2026/12/14，利用者の判断）
+- **歩行中のリセットは決定的でない（4a の決定性は不合格のまま記録し，改修しない）**．リセットを送るスキャンが guidedog の処理時間（別スレッドの検査と探索）で
+  回ごとに 1〜2 個ずれるため，歩行中のリセットでは全区間の差が基準（RMS 0.05 m）を満たせない（5：107〜182 mm，5b：79〜260 mm）．
+  戻った後の区間の差は 0.7〜1.4 mm で，結果はそろう．同じスキャンで送った回どうしの差は 0（5b の +1.5 m・+60° の 1 回目と 3 回目）．
+- 地図の無い場所では，位置が正しくても DEGRADED・LOST になり，`stop_tf_on: degraded` で TF が止まる（5b の試験 6 で 9 s）．
+  経路は地図の中に限るという前提のもとでは正しい動きとし，実機でも `stop_tf_on: degraded` のまま使う．
+
+## 段階 5 の後：guidedog_localization を guide_dog_robot に移す（2026/12/14，利用者の判断）
+
+### 5c-1. 移した後の確認の判定基準（走らせる前に決めたもの，`run_relocate_check.sh`）
+移した後（guidedog_localization は go2_mpc_ws の install，bag は `$GUIDEDOG_DATA`）に，5b の試験 1 と 4b を走らせ，移す前（5b の出力）と比べる．
+
+| 試験 | 判定基準 |
+|---|---|
+| 1（統合型 ×2，分離型 ×1） | 統合型の各回が，移す前の n1 か n2 の**どちらかと位置の差 RMS 0.05 m 以下**．分離型が移す前の sep1 と xy の差 RMS 0.05 m 以下．分離型との差が試験 1 の基準（RMS 0.1 m 以下，最大 0.2 m 以下）を満たす |
+| 4b（+1.0 m・+30°，+1.5 m・+60° 各 ×2） | 4 回とも 5b-2 の 4b の基準を満たす（移す前と同じ判定）．移す前の 3 回との位置の差は記録する（移す前も回によって 2 通りに分かれたので判定しない） |
+
+### 5c-2. 移したもの（2026/12/14）
+- **guidedog_localization**：guide_dog_robot の feature/prior-map-localization に `git subtree add --prefix=guidedog_localization`（`--squash` なし）で取り込んだ．
+  マージコミットの 2 番目の親から，手元のリポジトリの 889b1a0〜cda7dde の 11 コミットがそのまま残る（`git log <マージ>^2`）．
+  `maps/map_level2.pcd`・`.yaml` だけをリポジトリに入れ（`.gitignore` の `!/maps/*.pcd`），launch の `map_path` の既定をそこにした．
+- **~/slam_ws/src/guidedog_localization**：消さずに `COLCON_IGNORE` を置いた．`~/slam_ws/build`・`install` の guidedog_localization は scratch に移した
+  （残っていると source の順番で使われる方が変わる）．go2_mpc_ws でビルドし，`ros2 pkg prefix guidedog_localization` が
+  `~/go2_mpc_ws/install/guidedog_localization` を指すこと，slam_ws だけを source すると見つからないことを確かめた．
+- **bag**：`~/guidedog_data/bag/` にコピーした（33 ファイル，605 MB．`diff -r` と sha256 で同じことを確かめた．元の `bag/` は消していない）．
+- **スクリプト**：`test/guidedog_env.sh`（`GUIDEDOG_DATA`，`SLAM_WS`，`GO2_WS`，`GUIDEDOG_SRC`）を source するようにし，bag の場所は
+  `${GUIDEDOG_DATA:-$HOME/guidedog_data}` にした．base_odom_node と guidedog_bringup は scratch のビルドではなく go2_mpc_ws の install を使う．
+
+### 5c-3. 移した後の確認の結果（`run_relocate_check.sh`，測った結果）
+
+| 試験 | 結果 | 判定 |
+|---|---|---|
+| 1 | 統合型 2 回とも，**移す前の n2 とビット単位で一致**（RMS 0.000 mm．n1 とは 0.900 mm）．分離型は移す前の sep1 と xy の差 RMS 0.333 mm，最大 1.5 mm．分離型との差 xy RMS 0.0168 m，最大 0.0471 m，yaw 最大 0.56°（移す前 0.0167 m・0.0464 m）．LOST 0 回，初期化の yaw の差 −0.157° | **合格** |
+| 4b | 4 回とも：LOST +0.76〜+0.89 s，静止中のリセット（静止 5.70〜5.81 s），**送った時刻 7.35〜8.47 s（< 12.45 s）**，戻って保ったのは外乱から 1.30〜2.50 s，**gravity_check 0.269〜0.326°** | **合格**（移す前と同じ判定） |
+| 4b の移す前との差（判定しない） | +1.0 m・+30° の 1 回目と +1.5 m・+60° の 2 回目は移す前の回とビット単位で一致．残りの 2 回はリセットの時刻（7.35 s，7.85 s）が移す前のどの回とも違い，差 RMS 74〜236 mm | 記録 |
+
 ## 地図と経路の座標（2026/12/14 の判断）
 - 以降の段階と試験は map_level2 を使う．
 - **今後使う地図を 1 つに決め，経路はその地図の座標で定義すること．** 地図を作り直すと座標が少し変わる：
@@ -793,6 +879,9 @@ bag 2 は出発点 (−1.45, −0.05) から西 → 北の廊下 → 東 → 南
 - 経路追従（go2_trajectory_tracker）が /localization/status を読んで止まるようにする（範囲外．段階 0 の判断 6）．
 - **stop_tf_on: degraded でも，跳んだスキャンの TF が 1 回だけ出てから止まる**（段階 5 の TF の記録）．経路追従は一度だけ誤った姿勢を受け取る．
   status は guidedog が跳びを見てから決めるため．止めるには FAST-LIO の中で跳びを見る必要がある（4c-4 の案と同じ所で判定できる）．
+- **実機の走行**：誤って止まった回数（stop_tf_on: degraded で，位置は正しいのに DEGRADED・LOST になった回数と場所）を記録する．
+- **地図が無く，しかも FAST-LIO が外れる場面**を実機の走行で確かめる（5b の試験 6 では FAST-LIO が外れず，リセットで戻る場面は試せなかった．
+  「外れてからリセットで戻る」は 4a で確かめた）．
 - 加速度のバイアスを別の日の bag で再評価する（3b-4 の y の不合格（判定保留））．較正用に，静止 30 s とその場での旋回を数回含む走行を録る．
 - 分離型（mode 既定）で，/Odometry の pose.covariance を座標系を直さずに /localization/odom に写している（3b-6）．今は読むノードが無いので直していない．
   使うノードができたら，map・base_link の軸に直す．

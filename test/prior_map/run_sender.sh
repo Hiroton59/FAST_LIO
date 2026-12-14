@@ -3,7 +3,7 @@
 # 使い方: run_sender.sh 出力dir 名前 delay "[x,y,z,roll,pitch,yaw_deg]" [FAST-LIO の追加の -p 引数...]
 HERE=$(cd $(dirname $0); pwd); IP=$HERE/../init_pose
 OUT=$1; NAME=$2; DELAY=$3; POSE=$4; shift 4
-source /opt/ros/humble/setup.bash; source /home/hurolab/slam_ws/install/setup.bash
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../guidedog_env.sh"
 export ROS_DOMAIN_ID=${ROS_DOMAIN_ID:-77} ROS_LOCALHOST_ONLY=1
 mkdir -p $OUT
 python3 $HERE/pose_sender.py --ros-args -p use_sim_time:=true -p delay:=$DELAY -p "pose:=$POSE" > $OUT/$NAME.sender.log 2>&1 &

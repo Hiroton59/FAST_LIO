@@ -10,3 +10,4 @@ $HERE/run_stage4.sh $OUT/stage4
 $HERE/run_stage5.sh $OUT/stage5
 $HERE/run_stage5b.sh $OUT/stage5b
 $HERE/run_slam_check.sh $OUT/slam $OUT/stage5b/n1_rec4.npz
+$HERE/run_relocate_check.sh $OUT/relocate $OUT/stage5b

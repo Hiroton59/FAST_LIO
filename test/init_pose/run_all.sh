@@ -2,7 +2,7 @@
 # 初期姿勢の試験を全部流して判定する（全部で約 75 分）．使い方: run_all.sh [出力dir]
 # 自己位置推定の改修前の条件も流すときは PRE_WS=改修前の FAST-LIO をビルドしたワークスペース を付ける．
 HERE=$(cd $(dirname $0); pwd); OUT=${1:-/tmp/init_pose_test}
-source /opt/ros/humble/setup.bash; source /home/hurolab/slam_ws/install/setup.bash
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../guidedog_env.sh"
 # 下の前回までの試験は，既定値を変える前（extrinsic_est_en: true，IMU キュー 10）の結果を再現するため，その値で走らせる
 export PRE_ARGS="-p mapping.extrinsic_est_en:=true -p common.imu_queue_depth:=10"
 T="[0.2992,0.0233,0.0545]"                      # 地図作成時の静的 TF map→camera_init の並進

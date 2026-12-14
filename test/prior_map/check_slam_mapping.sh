@@ -4,11 +4,10 @@
 # （launch が作る /tmp/launch_params_* はその中身に置き換える）を比べて止める．
 # 使い方: check_slam_mapping.sh 出力dir
 OUT=${1:?出力dir}; mkdir -p $OUT
-R=/home/hurolab/go2_mpc_ws/src/guide_dog_robot
+R=${GO2_WS:-$HOME/go2_mpc_ws}/src/guide_dog_robot
 git -C $R show main:guidedog_bringup/launch/slam.launch.py > $OUT/slam_old.launch.py
 cp $R/guidedog_bringup/launch/slam.launch.py $OUT/slam_new.launch.py
-source /opt/ros/humble/setup.bash; source /home/hurolab/slam_ws/install/setup.bash; source /home/hurolab/livox_ws/install/setup.bash
-source ${GO2ODOM:-/tmp/claude-1000/s/608590407479/scratchpad/go2odom/install}/setup.bash
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../guidedog_env.sh"; source /home/hurolab/livox_ws/install/setup.bash
 export ROS_DOMAIN_ID=88 ROS_LOCALHOST_ONLY=1; unset DISPLAY WAYLAND_DISPLAY
 for v in old new; do
   setsid ros2 launch $OUT/slam_$v.launch.py > $OUT/$v.log 2>&1 &

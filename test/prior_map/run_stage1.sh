@@ -8,7 +8,7 @@
 # 走らせる前に前回のノードが残っていないかを各スクリプトが確かめる．
 set -e
 HERE=$(cd $(dirname $0); pwd); IP=$HERE/../init_pose; OUT=$1; mkdir -p $OUT
-B=/home/hurolab/slam_ws/src/guidedog_localization/bag/20261202
+B=${GUIDEDOG_DATA:-$HOME/guidedog_data}/bag/20261202
 python3 $HERE/make_map_meta.py $B/1/raw_1202_2012 $B/1/map.yaml
 python3 $HERE/clean_map.py $B/1/map.pcd $B/1/map_clean.pcd
 $IP/loc/run_loc.sh $OUT sep 1.0 -1.45 -0.05 -2.988

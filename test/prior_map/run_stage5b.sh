@@ -4,7 +4,7 @@
 # 使い方: run_stage5b.sh 出力dir    （OLD_REF・OLD_CLOUD：改修前（5141bc5）の地図作成モードの /Odometry の csv と /cloud_registered の npy）
 HERE=$(cd $(dirname $0); pwd); IP=$HERE/../init_pose; OUT=${1:?出力dir}; mkdir -p $OUT
 unset MAP_VOXEL PRE_ARGS
-B=/home/hurolab/slam_ws/src/guidedog_localization/bag/20261202
+B=${GUIDEDOG_DATA:-$HOME/guidedog_data}/bag/20261202
 M2=$B/1/map_level2.pcd
 E="python3 $HERE/stage5_eval.py"
 SC=/tmp/claude-1000/s/608590407479/scratchpad

@@ -6,9 +6,9 @@
 # 起動前に前回のノードが残っていないかを確かめる．終了後に残ったノードは PID で止める．
 HERE=$(cd $(dirname $0); pwd); IP=$HERE/../init_pose
 OUT=$1; NAME=$2; X=$3; Y=$4; YAW=$5; shift 5
-B=${BAGDIR:-/home/hurolab/slam_ws/src/guidedog_localization/bag/20261202}
+B=${BAGDIR:-${GUIDEDOG_DATA:-$HOME/guidedog_data}/bag/20261202}
 MAP=${MAP:-$B/1/map_clean.pcd}
-source /opt/ros/humble/setup.bash; source /home/hurolab/slam_ws/install/setup.bash
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../guidedog_env.sh"
 export ROS_DOMAIN_ID=${ROS_DOMAIN_ID:-79} ROS_LOCALHOST_ONLY=1
 if pgrep -x fastlio_mapping >/dev/null || pgrep -x localization_no >/dev/null; then echo "前回のノードが残っています"; exit 1; fi
 mkdir -p $OUT; cd $OUT

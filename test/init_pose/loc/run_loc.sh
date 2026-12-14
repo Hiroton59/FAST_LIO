@@ -7,8 +7,8 @@
 # 起動前に前回のノードが残っていないかを確かめる．終了後に残ったノードは PID で止める．
 HERE=$(cd $(dirname $0); pwd)
 OUT=$1; NAME=$2; RATE=$3
-B=${BAGDIR:-/home/hurolab/slam_ws/src/guidedog_localization/bag/20261202}
-source /opt/ros/humble/setup.bash; source /home/hurolab/slam_ws/install/setup.bash
+B=${BAGDIR:-${GUIDEDOG_DATA:-$HOME/guidedog_data}/bag/20261202}
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../../guidedog_env.sh"
 [ -n "$PRE_WS" ] && source $PRE_WS/install/setup.bash
 echo "fast_lio from: $(ros2 pkg prefix fast_lio)"
 export ROS_DOMAIN_ID=${ROS_DOMAIN_ID:-78} ROS_LOCALHOST_ONLY=1
