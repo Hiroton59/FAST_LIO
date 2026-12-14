@@ -80,6 +80,15 @@ for i in 1 2 3; do
 done
 $E runs $OUT/h1_rec4.npz $OUT/h2_rec4.npz $OUT/h3_rec4.npz 2>/dev/null
 
+echo "== 6 追加の測定（判定しない）：x > 1.0 の点を除く（x > −0.47 では初期化が一致率 0.74 で失敗したため）"
+python3 $HERE/crop_map.py $M2 $B/1/map_level2_cut1.pcd xgt 1.0 2>/dev/null
+for i in 1 2 3; do
+  MAP=$B/1/map_level2_cut1.pcd $HERE/run_fl4.sh $OUT hx$i > /dev/null 2>&1
+  echo "-- hx$i"; $E init $OUT/hx$i.log; $E status $OUT/hx${i}_rec4.npz 2>/dev/null; $E region $OUT/hx${i}_rec4.npz 1.0 2>/dev/null
+  grep -E "status .*→|LOST：|リセット開始|リセット：|リセットしません|静止を示しません" $OUT/hx$i.log | sed 's/.*\]: //' | cut -c1-200
+done
+$E runs $OUT/hx1_rec4.npz $OUT/hx2_rec4.npz $OUT/hx3_rec4.npz 2>/dev/null
+
 echo "== 8. 処理時間"
 $IP/run_one.sh $OUT t_orig "[0.0,0.0,0.0]" "[0.0,0.0,0.0]" true 1.0 -p stats.scan_log_path:=$OUT/t_orig_scans.txt > /dev/null 2>&1
 for V in 0.5 0.0; do for k in 1 2; do
