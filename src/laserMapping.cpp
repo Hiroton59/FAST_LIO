@@ -863,6 +863,9 @@ public:
         this->declare_parameter<int>("pcd_save.interval", -1);
         this->declare_parameter<vector<double>>("mapping.extrinsic_T", vector<double>());
         this->declare_parameter<vector<double>>("mapping.extrinsic_R", vector<double>());
+        this->declare_parameter<vector<double>>("mapping.init_pos", vector<double>{0., 0., 0.});
+        this->declare_parameter<vector<double>>("mapping.init_rpy_deg", vector<double>{0., 0., 0.});
+        this->declare_parameter<bool>("mapping.init_rotate_gravity", true);
 
         this->get_parameter_or<bool>("publish.path_en", path_en, true);
         this->get_parameter_or<bool>("publish.effect_map_en", effect_pub_en, false);
@@ -925,6 +928,26 @@ public:
         Lidar_T_wrt_IMU<<VEC_FROM_ARRAY(extrinT);
         Lidar_R_wrt_IMU<<MAT_FROM_ARRAY(extrinR);
         p_imu->set_extrinsic(Lidar_T_wrt_IMU, Lidar_R_wrt_IMU);
+        {
+            // 初期姿勢（camera_init での IMU の姿勢）．回転は tf2 の static_transform_publisher と
+            // 同じく R = Rz(yaw) Ry(pitch) Rx(roll)．
+            vector<double> ip, irpy;
+            bool rot_grav = true;
+            this->get_parameter_or<vector<double>>("mapping.init_pos", ip, vector<double>{0., 0., 0.});
+            this->get_parameter_or<vector<double>>("mapping.init_rpy_deg", irpy, vector<double>{0., 0., 0.});
+            this->get_parameter_or<bool>("mapping.init_rotate_gravity", rot_grav, true);
+            if (ip.size() != 3 || irpy.size() != 3)
+                throw std::runtime_error("mapping.init_pos / mapping.init_rpy_deg must have 3 elements");
+            const double d2r = M_PI / 180.0;
+            M3D R = (Eigen::AngleAxisd(irpy[2] * d2r, V3D::UnitZ()) *
+                     Eigen::AngleAxisd(irpy[1] * d2r, V3D::UnitY()) *
+                     Eigen::AngleAxisd(irpy[0] * d2r, V3D::UnitX())).toRotationMatrix();
+            p_imu->init_rot = R;
+            p_imu->init_pos = V3D(ip[0], ip[1], ip[2]);
+            p_imu->init_rotate_grav = rot_grav;
+            RCLCPP_INFO(this->get_logger(), "initial state: pos [%.4f %.4f %.4f], rpy [%.3f %.3f %.3f] deg, rotate gravity: %s",
+                        ip[0], ip[1], ip[2], irpy[0], irpy[1], irpy[2], rot_grav ? "true" : "false");
+        }
         p_imu->set_gyr_cov(V3D(gyr_cov, gyr_cov, gyr_cov));
         p_imu->set_acc_cov(V3D(acc_cov, acc_cov, acc_cov));
         p_imu->set_gyr_bias_cov(V3D(b_gyr_cov, b_gyr_cov, b_gyr_cov));

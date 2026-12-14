@@ -58,6 +58,13 @@ class ImuProcess
   V3D cov_bias_acc;
   double first_lidar_time;
 
+  // 初期状態（world = camera_init での IMU の姿勢と位置）．既定は単位行列・原点で従来と同じ．
+  // init_rotate_grav が true なら重力ベクトルも init_rot で回す（正しい実装）．
+  // false は「姿勢だけ回して重力を回さない」誤った実装を再現する試験用．
+  M3D  init_rot = Eye3d;
+  V3D  init_pos = Zero3d;
+  bool init_rotate_grav = true;
+
  private:
   void IMU_init(const MeasureGroup &meas, esekfom::esekf<state_ikfom, 12, input_ikfom> &kf_state, int &N);
   void UndistortPcl(const MeasureGroup &meas, esekfom::esekf<state_ikfom, 12, input_ikfom> &kf_state, PointCloudXYZI &pcl_in_out);
@@ -190,9 +197,11 @@ void ImuProcess::IMU_init(const MeasureGroup &meas, esekfom::esekf<state_ikfom, 
     N ++;
   }
   state_ikfom init_state = kf_state.get_x();
-  init_state.grav = S2(- mean_acc / mean_acc.norm() * G_m_s2);
-  
-  //state_inout.rot = Eye3d; // Exp(mean_acc.cross(V3D(0, 0, -1 / scale_gravity)));
+  // 静止中の加速度計から求めた重力は IMU 座標系での向き．world での向きは init_rot で回したもの．
+  const V3D grav_imu = - mean_acc / mean_acc.norm() * G_m_s2;
+  init_state.grav = S2(init_rotate_grav ? V3D(init_rot * grav_imu) : grav_imu);
+  init_state.rot = Eigen::Quaterniond(init_rot);
+  init_state.pos = init_pos;
   init_state.bg  = mean_gyr;
   init_state.offset_T_L_I = Lidar_T_wrt_IMU;
   init_state.offset_R_L_I = Lidar_R_wrt_IMU;
