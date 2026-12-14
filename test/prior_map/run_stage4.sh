@@ -2,8 +2,10 @@
 # 段階 4（監視とリセット）の試験．すべて 1 倍速，bag 2，map_level2．使い方: run_stage4.sh 出力dir
 #  1. gtest：リセットで使う重力とバイアス（test_reset_state），初期姿勢と重力（test_gravity_init）
 #  2. 外乱なし（nominal）：status，NDT の検査の値，姿勢の 1 スキャンごとの変化（閾値の根拠）
-#  3. 外乱あり ×3：20 s で /fast_lio/initial_pose に +0.5 m・+15° の誤った姿勢を送る．検知，LOST，リセット，戻るまでの時間
-#  4. localization.stop_tf_when_lost:=true で 3 と同じ外乱．base_odom_node と go2_trajectory_tracker を動かし，止まるまでの時間
+#  3. 外乱あり ×3：20 s で /fast_lio/initial_pose に +0.5 m・+15° の誤った姿勢を送る．歩行中のままリセット（reset.require_stationary:=false）．
+#     検知，LOST，リセット，戻るまでの時間
+#  3b. 同じ外乱を既定（reset.require_stationary:=true）で：静止するまで待ち，10 s で WARN を出すか
+#  4. localization.stop_tf_on:=lost で 3 と同じ外乱．base_odom_node と go2_trajectory_tracker を動かし，止まるまでの時間
 #  5. 既定値のまま：FAST-LIO（enable false，bag 1）の /Odometry と /cloud_registered が 5141bc5 と一致するか（OLD_REF があれば），
 #     guidedog の分離型（mode 既定）
 HERE=$(cd $(dirname $0); pwd); IP=$HERE/../init_pose; OUT=${1:?出力dir}; mkdir -p $OUT
@@ -26,12 +28,16 @@ print(f'localization/odom の 1 スキャンごとの変化 最大 {np.linalg.no
 PY
 for n in inj1 inj2 inj3; do
   echo "== 3. 外乱あり $n"
-  INJECT_T=20.0 $HERE/run_fl4.sh $OUT $n > /dev/null 2>&1
+  INJECT_T=20.0 $HERE/run_fl4.sh $OUT $n reset_require_stationary:=false > /dev/null 2>&1
   python3 $HERE/recovery_check.py $OUT/nominal_rec4.npz $OUT/${n}_rec4.npz 2>/dev/null | grep -vE "^ +[0-9]"
   grep -E "リセット：|リセット失敗|reset: gravity from|reset: gravity check vs" $OUT/$n.log | sed 's/.*\]: //'
 done
-echo "== 4. stop_tf_when_lost"
-INJECT_T=20.0 TRACKER_T=19.0 $HERE/run_fl4.sh $OUT tfstop stop_tf_when_lost:=true > /dev/null 2>&1
+echo "== 3b. 既定（静止を待つ）"
+INJECT_T=20.0 $HERE/run_fl4.sh $OUT injwait > /dev/null 2>&1
+python3 $HERE/recovery_check.py $OUT/nominal_rec4.npz $OUT/injwait_rec4.npz 2>/dev/null | grep -vE "^ +[0-9]"
+grep -E "IMU が静止を示しません|リセット開始|リセット：|リセットしません" $OUT/injwait.log | sed 's/.*\]: //' | cut -c1-200
+echo "== 4. stop_tf_on:=lost（歩行中のままリセット）"
+INJECT_T=20.0 TRACKER_T=19.0 $HERE/run_fl4.sh $OUT tfstop stop_tf_on:=lost reset_require_stationary:=false > /dev/null 2>&1
 python3 $HERE/tf_stop_check.py $OUT/tfstop_rec4.npz $OUT/tfstop.tracker.log $OUT/tfstop.tracker_start.log 2>/dev/null
 echo "== 5. 既定値"
 $IP/run_one.sh $OUT def "[0.0,0.0,0.0]" "[0.0,0.0,0.0]" true 1.0 > /dev/null 2>&1

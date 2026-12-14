@@ -25,8 +25,16 @@ print(f'比べた stamp {len(e)} 個．外乱 {inj:.2f} s' if inj else f'比べ�
 prev = None
 for t, s in st:
     if s != prev:
-        print(f'  status {["OK","DEGRADED","LOST"][int(s)] if s >= 0 else "WAITING"} at {t - B:.2f} s')
+        print(f'  status {["OK","DEGRADED","LOST"][int(s)] if s >= 0 else "WAITING"} at {t - B:.2f} s'
+              + (f'（外乱から {t - B - inj:+.2f} s）' if inj and t - B > inj else ''))
         prev = s
+tf = b['tf']
+if len(tf) > 1:
+    g = np.diff(tf[:, 0]); k = np.where(g > 0.3)[0]
+    for kk in k:
+        t_deg = next((t - B for t, s in st if s >= 1 and t - B > (inj or 0) - 0.01), None)
+        print(f'  TF map→body の途切れ {g[kk]:.3f} s：最後 {tf[kk, 0] - B:.3f} s，再開 {tf[kk + 1, 0] - B:.3f} s'
+              + (f'（外乱から {tf[kk, 0] - B - inj:+.3f} s，最初の DEGRADED/LOST から {tf[kk, 0] - B - t_deg:+.3f} s）' if inj and t_deg else ''))
 ip = b['initial_pose']
 for r in ip:
     print(f'  /fast_lio/initial_pose at {r[0] - B:.2f} s ({r[1]:.3f}, {r[2]:.3f})')

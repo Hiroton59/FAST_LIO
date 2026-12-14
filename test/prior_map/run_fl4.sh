@@ -16,6 +16,8 @@ MAP=${MAP:-$B/1/map_level2.pcd}
 GO2ODOM=${GO2ODOM:-/tmp/claude-1000/s/608590407479/scratchpad/go2odom/install}
 source /opt/ros/humble/setup.bash; source /home/hurolab/slam_ws/install/setup.bash
 export ROS_DOMAIN_ID=${ROS_DOMAIN_ID_TEST:-79} ROS_LOCALHOST_ONLY=1
+# lo はマルチキャストできないので CycloneDDS の参加者の番号が既定の上限で足りなくなる（追従の試験はノードが多い）．試験の間だけ上限を上げる
+export CYCLONEDDS_URI=${CYCLONEDDS_URI:-'<CycloneDDS><Domain><Discovery><ParticipantIndex>auto</ParticipantIndex><MaxAutoParticipantIndex>60</MaxAutoParticipantIndex></Discovery></Domain></CycloneDDS>'}
 for x in fastlio_mapping localization_no base_odom_node trajectory_tra; do
   if pgrep -x $x >/dev/null; then echo "前回のノードが残っています: $x"; exit 1; fi
 done

@@ -999,8 +999,12 @@ public:
         this->declare_parameter<double>("localization.reset.snapshot_interval", 1.0);
         this->declare_parameter<double>("localization.reset.snapshot_window", 30.0);
         this->declare_parameter<double>("localization.reset.snapshot_lookback", 5.0);
-        // true なら /localization/status が LOST の間 world→body の TF を送らない（/Odometry は送り続ける）
+        // world→body の TF を止める status：none（既定．止めない）/ lost / degraded（DEGRADED と LOST）．/Odometry は送り続ける
+        this->declare_parameter<string>("localization.stop_tf_on", "none");
+        // 互換：true なら stop_tf_on: lost と同じ（stop_tf_on が none のとき）
         this->declare_parameter<bool>("localization.stop_tf_when_lost", false);
+        // リセットのこの時間 [s] 後に，推定した重力と地図の重力の角度をログに出す
+        this->declare_parameter<double>("localization.reset.gravity_log_delay", 5.0);
         // base_link→IMU の外部パラメータ（段階 0 の案 A）．既定は無効（従来どおり）
         this->declare_parameter<bool>("extrinsic.base_to_imu.enable", false);
         this->declare_parameter<vector<double>>("extrinsic.base_to_imu.xyz", vector<double>{0., 0., 0.});
@@ -1171,10 +1175,19 @@ public:
                 this->get_parameter_or<double>("localization.reset.snapshot_interval", si, 1.0);
                 this->get_parameter_or<double>("localization.reset.snapshot_window", sw, 30.0);
                 this->get_parameter_or<double>("localization.reset.snapshot_lookback", snap_lookback_, 5.0);
-                this->get_parameter_or<bool>("localization.stop_tf_when_lost", stop_tf_when_lost_, false);
+                bool stl = false;
+                this->get_parameter_or<bool>("localization.stop_tf_when_lost", stl, false);
+                this->get_parameter_or<string>("localization.stop_tf_on", stop_tf_on_, string("none"));
+                if (stop_tf_on_ != "none" && stop_tf_on_ != "lost" && stop_tf_on_ != "degraded")
+                {
+                    RCLCPP_FATAL(this->get_logger(), "localization.stop_tf_on must be none, lost or degraded: %s", stop_tf_on_.c_str());
+                    throw std::runtime_error("invalid localization.stop_tf_on");
+                }
+                if (stl && stop_tf_on_ == "none") stop_tf_on_ = "lost";
+                this->get_parameter_or<double>("localization.reset.gravity_log_delay", grav_log_delay_, 5.0);
                 snap_buf_ = BiasSnapshotBuffer(si, sw);
-                RCLCPP_INFO(this->get_logger(), "reset: bias snapshots every %.2f s while %s is OK, kept %.1f s, used from %.1f s before the first non-OK; stop_tf_when_lost %s",
-                            si, status_topic_.c_str(), sw, snap_lookback_, stop_tf_when_lost_ ? "true" : "false");
+                RCLCPP_INFO(this->get_logger(), "reset: bias snapshots every %.2f s while %s is OK, kept %.1f s, used from %.1f s before the first non-OK; stop_tf_on %s",
+                            si, status_topic_.c_str(), sw, snap_lookback_, stop_tf_on_.c_str());
             }
             RCLCPP_INFO(this->get_logger(), "initial state: pos [%.4f %.4f %.4f], rpy [%.3f %.3f %.3f] deg, rotate gravity: %s",
                         ip[0], ip[1], ip[2], irpy[0], irpy[1], irpy[2], rot_grav ? "true" : "false");
@@ -1502,6 +1515,14 @@ private:
                 scan_log_ << std::fixed << std::setprecision(3) << Measures.lidar_beg_time - first_lidar_time << " " << 1000.0 * (t5 - t0) << " "
                           << feats_undistort->points.size() << " " << feats_down_size << " " << effct_feat_num << "\n";
             if (loc_mode && pose_applied_ && !ref_valid_) update_reference();
+            if (loc_mode && grav_log_at_ > 0 && lidar_end_time >= grav_log_at_)
+            {
+                grav_log_at_ = -1.0;
+                const V3D g(state_point.grav[0], state_point.grav[1], state_point.grav[2]);
+                RCLCPP_INFO(this->get_logger(), "reset +%.1f s: estimated gravity vs map metadata %s deg, ba [%.4f %.4f %.4f]", grav_log_delay_,
+                            map_grav_valid_ ? to_string_prec(vectorAngleDeg(g, map_grav_dir_)).c_str() : "(no map gravity)",
+                            state_point.ba[0], state_point.ba[1], state_point.ba[2]);
+            }
             if (loc_mode && pose_applied_ && loc_status_ == "OK")
                 snap_buf_.maybePush(lidar_end_time, V3D(state_point.bg), V3D(state_point.ba));
             {
@@ -1567,7 +1588,7 @@ private:
             t_bad_ = lidar_end_time;
             t_bad_valid_ = true;
         }
-        const bool sup = stop_tf_when_lost_ && s == "LOST";
+        const bool sup = (stop_tf_on_ == "lost" && s == "LOST") || (stop_tf_on_ == "degraded" && (s == "LOST" || s == "DEGRADED"));
         RCLCPP_INFO(this->get_logger(), "localization status %s -> %s at scan t %.3f%s%s", loc_status_.empty() ? "(none)" : loc_status_.c_str(),
                     s.c_str(), lidar_end_time, t_bad_valid_ ? (", first non-OK at " + to_string_prec(t_bad_)).c_str() : "",
                     sup != tf_suppressed ? (sup ? ", TF stopped" : ", TF resumed") : "");
@@ -1675,6 +1696,7 @@ private:
                     map_grav_valid_ ? (", vs map metadata gravity " + to_string_prec(vectorAngleDeg(g, map_grav_dir_)) + " deg").c_str() : "");
         if (err > 0.5)
             RCLCPP_ERROR(this->get_logger(), "initial pose: gravity check %.2f deg (> 0.5)", err);
+        if (reset) grav_log_at_ = lidar_end_time + grav_log_delay_;
         if (reset && !Measures.imu.empty())
         {
             // 走行中のリセット：初期化のときの加速度とは姿勢が違うので，このスキャンの加速度の平均とも比べる（歩行の加速度を含む）
@@ -1682,7 +1704,7 @@ private:
             for (const auto &m : Measures.imu)
                 acc += V3D(m->linear_acceleration.x, m->linear_acceleration.y, m->linear_acceleration.z);
             acc /= double(Measures.imu.size());
-            RCLCPP_INFO(this->get_logger(), "reset: gravity check vs this scan's mean acc %.3f deg (%zu IMU samples, |acc| %.4f; includes walking accelerations)",
+            RCLCPP_INFO(this->get_logger(), "reset: gravity check vs this scan's mean acc %.3f deg (%zu IMU samples, |acc| %.4f; while walking this includes walking accelerations)",
                         gravityAlignmentErrorDeg(R_mi, g, acc), Measures.imu.size(), acc.norm());
         }
         if (!reset)
@@ -1848,7 +1870,9 @@ private:
     string status_topic_ = "/localization/status", loc_status_;
     BiasSnapshotBuffer snap_buf_;
     double snap_lookback_ = 5.0, t_bad_ = 0.0;
-    bool t_bad_valid_ = false, stop_tf_when_lost_ = false;
+    bool t_bad_valid_ = false;
+    string stop_tf_on_ = "none";
+    double grav_log_delay_ = 5.0, grav_log_at_ = -1.0;
     rclcpp::Publisher<std_msgs::msg::String>::SharedPtr pub_state_;
     rclcpp::Publisher<fast_lio::msg::Health>::SharedPtr pub_health_;
     string state_str_;
