@@ -48,3 +48,11 @@
             pcd_save_en: true
             interval: -1                 # how many LiDAR frames saved in each pcd file; 
                                         # -1 : all frames will be saved in ONE pcd file, may lead to memory crash when having too much frames.
+        # base_link→IMU（段階 0 の案 A）．値は静的 TF map→camera_init と同じ（2026/12/02 の bag と地図を作った値）．
+        # enable: false の間は使わない（従来どおり）．統合型の launch で enable を true にする．
+        extrinsic:
+            base_to_imu:
+                enable: false
+                xyz: [ 0.2992, 0.0233, 0.0545 ]
+                rpy_deg: [ 0.0, 15.00003507652495, 0.0 ]   # 0.2618 rad
+            publish_static_tf: false     # true で body→base_link と body→livox_frame を出す（launch の静的 TF と二重にしない）

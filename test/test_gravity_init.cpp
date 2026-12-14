@@ -103,3 +103,17 @@ TEST(GravityInit, InitialPoseIsApplied)
   // S2 は大きさを 98090/10000 = 9.809 に固定して持つ（use-ikfom.hpp）
   EXPECT_NEAR(V3D(s.grav[0], s.grav[1], s.grav[2]).norm(), 9.809, 1e-9);
 }
+
+TEST(GravityInit, GravityForNewPoseKeepsAlignment)
+{
+  // IMU の初期化直後（姿勢 rot0，重力 grav0 は静止中の加速度と合っている）から，
+  // 初期位置の姿勢 R_new に置き換えたとき，grav = R_new·rot0ᵀ·grav0 なら加速度との差は 0 のまま．
+  // 重力を置き換えない（grav0 のまま）と，R_new と rot0 の傾きの差がそのまま出る．
+  const M3D rot0 = Eye3d;
+  const V3D grav0 = -kAccBag1.normalized() * 9.809;
+  const M3D R_new = rpy(-0.413, 3.557 + 15.0, -171.42);
+  const V3D g = gravityForNewPose(R_new, rot0, grav0);
+  EXPECT_LT(gravityAlignmentErrorDeg(R_new, g, kAccBag1), 1e-6);
+  EXPECT_NEAR(g.norm(), 9.809, 1e-9);
+  EXPECT_GE(gravityAlignmentErrorDeg(R_new, grav0, kAccBag1), 10.0);
+}

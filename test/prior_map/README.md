@@ -202,3 +202,94 @@ map→IMU (−1.7421, −0.1188, 0.0545)，rpy (0, 15, −171.1998)°．地図�
 ### 1-6. 段階 1 でしていないこと
 - `extrinsic.base_to_imu` と静的 TF の送出（案 A）：段階 2 で初期位置の受け取りと一緒に入れる．
 - 初期位置を待つ間に毎スキャン状態を戻す処理，重力の基準値の保存，/fast_lio/initial_pose：段階 2．
+
+**追記（段階 2 の前）**：段階 1 の初期姿勢の与え方（`mapping.init_pos`・`init_rpy_deg` に map→IMU）は段階 2 で使えなくなった（地図固定モードでは起動時にエラー）．
+`run_stage1.sh` は同じ姿勢を `localization.initial_pose`（roll・pitch 0）と `extrinsic.base_to_imu` で与えるように直した．上の 1-5 の数値は段階 1 のコードでの結果．
+
+**41 ms が起きた時刻（段階 1 のログから分かる範囲）**：段階 1 では 1 スキャンごとの処理時間を残していなかった．
+ログにあるのは前半・後半の平均だけで，41 ms が出た回は前半 2.61 ms・後半 2.41 ms，出なかった回は 2.45 ms・2.43 ms．
+前半だけが 0.16 ms 高く，約 39 ms の余分が前半の 246 スキャンの 1 回に入った分とほぼ同じなので，前半（0〜約 25 s）に起きたと考える（未確認）．
+段階 2 から `stats.scan_log_path` で 1 スキャンごとに，最初のスキャンからの秒数・処理時間・点の数（歪み補正後，間引き後）・effct_feat_num を書く．段階 5 の試験 8 で使う．
+
+## 段階 2：初期位置の受け取り（2026/12/14）
+
+### 2-1. 実装（FAST-LIO，`src/laserMapping.cpp`）
+新しいパラメータ（既定ではどれも従来の動作を変えない．2-5 で確かめた）：
+
+| パラメータ | 既定 | 意味 |
+|---|---|---|
+| `extrinsic.base_to_imu.enable` | `false` | base_link→IMU を使う（段階 0 の案 A） |
+| `extrinsic.base_to_imu.xyz` / `.rpy_deg` | `[0,0,0]` | mid360.yaml に `[0.2992, 0.0233, 0.0545]` / `[0, 15.00003507652495, 0]`（enable は false）を書いた |
+| `extrinsic.publish_static_tf` | `false` | 静的 TF body→base_link（base_to_imu の逆）と body→livox_frame（extrinsic_T/R）を出す |
+| `frames.base` / `frames.lidar` | `base_link` / `livox_frame` | 上の静的 TF の名前 |
+| `localization.initial_pose` | `[]` | map での base_link の姿勢 [x, y, z, roll, pitch, yaw(deg)]．空なら /fast_lio/initial_pose を待つ |
+| `localization.wait_motion_acc_tol` | `0.1` | 待つ間，\|加速度\| が静止中の平均から相対でこれを超えたら WARN |
+| `localization.wait_motion_gyr_tol` | `0.1` | 待つ間，角速度（バイアスを引く）がこれ [rad/s] を超えたら WARN |
+| `localization.ref_scans` / `ref_min_effective` | `50` / `100` | effct_feat_num ≥ 100 のスキャンが 50 回続いたら重力とバイアスを基準値として保存 |
+| `stats.scan_log_path` | `""` | 1 スキャンごとの記録 |
+
+- 地図作成モードで `base_to_imu.enable` のとき，初期姿勢は base_link→IMU（world = 起動時の base_link）．`mapping.init_pos`・`init_rpy_deg` と同時に使うとエラー．
+- 地図固定モード（`localization.enable`）：
+  - `/fast_lio/initial_pose`（PoseWithCovarianceStamped，map での base_link）を購読する．購読は `cb_group_main_`（timer と同じ排他グループ）．
+  - `/fast_lio/state`（transient local）に `IMU_INIT` → `WAITING_POSE` → `TRACKING` を出す．
+  - IMU の初期化直後の状態と共分散を保存し，初期位置が来るまでは毎スキャン（`p_imu->Process` の後）その状態に戻して return する（/Odometry も TF も出さない）．このとき IMU の動きを調べて WARN．
+  - 初期位置を受け取ったら次のスキャンで反映：rot = R_map_imu，pos = p_map_imu（= T_map_base·T_base_imu），vel = 0，
+    grav = R_map_imu·rot0ᵀ·grav0（`gravityForNewPose`），バイアスは初期化直後のまま，共分散は初期値．
+    gravity_check（初期化直後の加速度の平均との角度）と，地図のメタデータの重力との角度をログに出す．
+  - 2 回目以降の初期位置（リセット）は，grav とバイアスを基準値（無ければ初期化直後の値）に戻す．段階 4 で試す．
+  - 地図の横の `.yaml` から gravity_direction を読む（無ければ WARN して比べない）．
+- gtest に `GravityForNewPoseKeepsAlignment` を足した（5 件すべて合格）．
+
+### 2-2. 実装（guidedog_localization）
+- `mode: fastlio_prior_map`（既定は `separate` で従来どおり）：
+  - 生の `/livox/lidar` を TF（base_link→livox_frame，FAST-LIO の静的 TF）で base_link に直して重ね（0.5 m 未満は除く），既存の初期位置合わせ（全周探索，一致率と差の判定）で地図に合わせる．
+  - `/livox/imu` の直近 400 個（2 s）の加速度の平均を base_link に直し，NDT の yaw のもとで地図のメタデータの重力と重なる roll・pitch を求める．
+    NDT の roll・pitch との差が `check.init_max_tilt_diff_deg`（1.0°）以上なら初期化を失敗とする（WARN，送らない）．
+  - 成功したら `/fast_lio/initial_pose` に送る．TF map→odom は出さない．走行中の位置合わせ（track）はしない（段階 4 で監視を入れる）．
+- `launch/raw_bag_fastlio_prior_map.launch.py`：FAST-LIO（localization.enable，base_to_imu.enable，publish_static_tf）＋ guidedog（fastlio_prior_map）＋ bag．静的 TF のノードは起動しない．
+
+### 2-3. 試験の結果（測った結果，1 倍速，bag 2，map_clean.pcd，`run_stage2.sh`）
+
+**統合型の launch で初期化から（L1）**
+- guidedog：一致率 0.93，2 位との差 0.25．roll・pitch は NDT −0.413°・3.557°，重力から −0.611°・4.290°，差 0.198°・0.733°（上限 1°）→ 送った姿勢 (−1.4544, −0.0411, 0.0013)，yaw −171.420°．
+- FAST-LIO：gravity check 0.000°，地図のメタデータの重力との角度 0.773°．50 スキャン後の基準値は地図の重力と 0.759°，加速度のバイアス (0.003, 0.008, −0.007) m/s²．
+- 待つ間の動きの WARN 0 回（\|加速度\| のずれの最大 0.036，角速度の最大 0.015 rad/s）．
+
+**初期位置が届く時刻によらないこと（判定：3 通りの軌跡の差が RMS 1 mm 以下）**
+WAITING_POSE（bag の開始から 1.32 s）の直後・1.025 s 後・3.000 s 後に，上の姿勢を `pose_sender.py` で送った．3 通りに共通する時刻（451 点，5.40〜50.40 s）で直後と比べた：
+
+| 送った時刻 | 位置の差 RMS | 最大 | 回転の差 最大 | 判定 |
+|---|---|---|---|---|
+| 1 秒後 | 0.546 mm | 3.445 mm | 0.100° | **合格** |
+| 3 秒後 | 0.854 mm | 6.492 mm | 0.095° | **合格** |
+
+- 時間帯別に見ると，差は反映した直後に大きい：1 秒後の回は自分の最初の姿勢（3.5 s）で 10.85 mm，3 秒後の回は 5.7 s で 6.49 mm．
+  0〜10 s の RMS は 2.65 mm・2.09 mm，10 s 以降は 0.31〜0.85 mm．
+- 考察（未確認）：待つ間は毎スキャン状態を戻すが，ImuProcess の内部（直前の IMU，歪み補正の起点の加速度・角速度）と，反映したスキャンの IMU のノイズは時刻で違う．
+  反映した直後の数スキャンはこの差が残り，その後は地図との照合で同じ解に寄る，と考える．
+
+**パラメータとトピックで同じ結果になること（判定：RMS 1 mm 以下）**
+- `localization.initial_pose`（IMU の初期化と同じスキャンで反映）と，トピックで直後に送ったもの（次のスキャンで反映）：共通 492 点で RMS 0.226 mm，最大 2.428 mm（2.5 s），回転の差 最大 0.046° → **合格**．
+
+**待つ間の動きの WARN が bag 2 の静止区間で出ないこと**
+- L1・3 通り・パラメータの 5 走行とも 0 回．待つ間の最大は \|加速度\| のずれ 0.027〜0.036，角速度 0.009〜0.015 rad/s（閾値 0.1・0.1）．
+- 閾値の既定値は bag 1 の静止中の最大（0.031，0.015 rad/s）の約 3 倍として決めた．このとき同じスクリプトで bag 2 の値（0.033，0.015）も表示していた．
+- 逆に，初期化を失敗させた走行（下の W_tilt05）では FAST-LIO が待ち続け，ロボットが動き出すと WARN が出た：
+  最初の WARN は bag の 12.55 s（角速度が 0.1 rad/s を超えるのは受信時刻で 12.45 s）．32 回（1 s ごとに間引いて表示）．
+- 訂正：段階 2 の前に「bag 2 は 14.40 s まで静止」と書いたが，これは最初の IMU のヘッダの時刻（bag の開始より 1.95 s 前）から数えた値だった．bag の開始から数えると 12.45 s．
+
+**roll・pitch の検査が働くこと（W_tilt05）**
+- `check.init_max_tilt_diff_deg` を 0.5 にすると，差 0.733° で初期化は失敗し，/fast_lio/initial_pose は送られなかった（FAST-LIO は WAITING_POSE のまま，/Odometry 0 姿勢）．
+
+**roll・pitch を 0 として与えたとき（参考，段階 2 の最初の確認）**
+- bag 2 の初期位置で base_link は map に対して pitch 約 3.6°（NDT）〜4.3°（重力から）傾いている．
+  `localization.initial_pose` に roll・pitch 0 を入れると，地図の重力との角度は 4.345°，50 スキャン後も 2.816° で，加速度のバイアスが (0.271, 0.041, 0.094) m/s² まで動いた．
+  NDT の roll・pitch を使った L1 では 0.773° と (0.003, 0.008, −0.007)．試験 2 などで初期位置を (x, y, yaw) だけで与えるときは，roll・pitch を NDT から取る必要がある．
+
+### 2-4. 統合型の重力と地図の重力の 0.77°（考察，未確認）
+NDT の pitch（3.56°）と重力から求めた pitch（4.29°）の差 0.73° とほぼ同じ．1-3 の 0.4°（静止中の加速度だけではバイアスと傾きを区別できない）と同じ種類の誤差が，
+地図を作った bag 1 と今の bag 2 の両方に入るので，0.4° の 2 倍程度までは起こりうると考える．上限 1° に対して余裕は 0.27° しかない．別の場所・別の日の bag で確かめる必要がある．
+
+### 2-5. 既定値で従来と同じか（測った結果）
+- FAST-LIO 既定（enable false），bag 1，1 倍速：/Odometry 618 姿勢は 5141bc5 の結果とビット単位で一致，/cloud_registered 34410 点も一致．
+- guidedog の分離型（mode 既定）：`init_pose/loc/run_loc.sh`，bag 2：初期化 −171.3°・一致率 0.94・差 0.24，LOST 0 回（段階 1 の前と同じ）．

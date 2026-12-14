@@ -38,6 +38,8 @@
 #include <math.h>
 #include <thread>
 #include <fstream>
+#include <sstream>
+#include <iomanip>
 #include <csignal>
 #include <chrono>
 #include <unistd.h>
@@ -59,6 +61,9 @@
 #include <sensor_msgs/msg/imu.hpp>
 #include <std_srvs/srv/trigger.hpp>
 #include <tf2_ros/transform_broadcaster.h>
+#include <tf2_ros/static_transform_broadcaster.h>
+#include <geometry_msgs/msg/pose_with_covariance_stamped.hpp>
+#include <std_msgs/msg/string.hpp>
 #include <geometry_msgs/msg/transform_stamped.hpp>
 #include <geometry_msgs/msg/vector3.hpp>
 #include <livox_ros_driver2/msg/custom_msg.hpp>
@@ -914,6 +919,27 @@ public:
         this->declare_parameter<bool>("localization.enable", false);
         this->declare_parameter<string>("localization.prior_map_path", "");
         this->declare_parameter<double>("localization.map_voxel", -1.0);  // 負なら filter_size_map，0 なら間引かない
+        // 初期位置（map 座標系での base_link の姿勢 [x, y, z [m], roll, pitch, yaw [deg]]）．空なら /fast_lio/initial_pose を待つ
+        this->declare_parameter<vector<double>>("localization.initial_pose", vector<double>());
+        // 初期位置を待つ間に IMU が動きを検出したら WARN：|加速度| が静止中の平均の大きさから相対でこれを超えて外れる，
+        // または角速度（ジャイロのバイアスを引いたもの）の大きさがこれ [rad/s] を超える．
+        // 既定値は bag 1（2026/12/02）の静止中の最大（0.031，0.015 rad/s）の約 3 倍
+        this->declare_parameter<double>("localization.wait_motion_acc_tol", 0.1);
+        this->declare_parameter<double>("localization.wait_motion_gyr_tol", 0.1);
+        // 初期位置を与えた後，effct_feat_num がこれ以上のスキャンが ref_scans 回続いたら，重力とバイアスを基準値として保存する
+        this->declare_parameter<int>("localization.ref_scans", 50);
+        this->declare_parameter<int>("localization.ref_min_effective", 100);
+        // base_link→IMU の外部パラメータ（段階 0 の案 A）．既定は無効（従来どおり）
+        this->declare_parameter<bool>("extrinsic.base_to_imu.enable", false);
+        this->declare_parameter<vector<double>>("extrinsic.base_to_imu.xyz", vector<double>{0., 0., 0.});
+        this->declare_parameter<vector<double>>("extrinsic.base_to_imu.rpy_deg", vector<double>{0., 0., 0.});
+        // 静的 TF body→base_link（base_to_imu が有効なとき）と body→LiDAR（mapping.extrinsic_T/R）を出す．
+        // 有効にするときは launch 側で同じ静的 TF を出さないこと（二重になる）
+        this->declare_parameter<bool>("extrinsic.publish_static_tf", false);
+        this->declare_parameter<string>("frames.base", "base_link");
+        this->declare_parameter<string>("frames.lidar", "livox_frame");
+        // 1 スキャンごとの記録（走行の開始からの秒数，処理時間，点の数など）を書くファイル．空なら書かない
+        this->declare_parameter<string>("stats.scan_log_path", "");
         // 起動時の取り付け角の監視：静止中の加速度の平均から IMU の roll・pitch を求め，期待値から外れたら WARN．
         // 既定の期待値は 2026/12/02 の bag 1・2 の静止中の値（pitch 17.29°・16.99°，roll −0.22°・−0.76°）から決めた．
         this->declare_parameter<bool>("mount_check.enable", true);
@@ -1010,6 +1036,63 @@ public:
             p_imu->init_rot = R;
             p_imu->init_pos = V3D(ip[0], ip[1], ip[2]);
             p_imu->init_rotate_grav = rot_grav;
+
+            // base_link→IMU
+            vector<double> bxyz, brpy;
+            this->get_parameter_or<bool>("extrinsic.base_to_imu.enable", base_to_imu_en_, false);
+            this->get_parameter_or<vector<double>>("extrinsic.base_to_imu.xyz", bxyz, vector<double>{0., 0., 0.});
+            this->get_parameter_or<vector<double>>("extrinsic.base_to_imu.rpy_deg", brpy, vector<double>{0., 0., 0.});
+            if (bxyz.size() != 3 || brpy.size() != 3)
+                throw std::runtime_error("extrinsic.base_to_imu.xyz / rpy_deg must have 3 elements");
+            const bool init_given = V3D(ip[0], ip[1], ip[2]).norm() > 0.0 || V3D(irpy[0], irpy[1], irpy[2]).norm() > 0.0;
+            if (base_to_imu_en_)
+            {
+                R_base_imu_ = (Eigen::AngleAxisd(brpy[2] * d2r, V3D::UnitZ()) *
+                               Eigen::AngleAxisd(brpy[1] * d2r, V3D::UnitY()) *
+                               Eigen::AngleAxisd(brpy[0] * d2r, V3D::UnitX())).toRotationMatrix();
+                t_base_imu_ = V3D(bxyz[0], bxyz[1], bxyz[2]);
+                RCLCPP_INFO(this->get_logger(), "extrinsic.base_to_imu: xyz [%.4f %.4f %.4f], rpy [%.5f %.5f %.5f] deg",
+                            bxyz[0], bxyz[1], bxyz[2], brpy[0], brpy[1], brpy[2]);
+                if (init_given)
+                {
+                    RCLCPP_FATAL(this->get_logger(), "extrinsic.base_to_imu.enable and mapping.init_pos / init_rpy_deg are both set. Use only one.");
+                    throw std::runtime_error("base_to_imu and init_pos/init_rpy_deg are both set");
+                }
+                if (!loc_mode)
+                {
+                    // 地図作成モード：world = 起動時の base_link（取り付けの傾きだけ補正）
+                    p_imu->init_rot = R_base_imu_;
+                    p_imu->init_pos = t_base_imu_;
+                    RCLCPP_INFO(this->get_logger(), "mapping: initial IMU pose = extrinsic.base_to_imu (world = base_link at start)");
+                }
+            }
+            if (loc_mode)
+            {
+                if (init_given)
+                {
+                    RCLCPP_FATAL(this->get_logger(), "localization.enable: give the initial pose by localization.initial_pose or /fast_lio/initial_pose, not mapping.init_pos / init_rpy_deg");
+                    throw std::runtime_error("mapping.init_pos/init_rpy_deg are not used in localization mode");
+                }
+                if (!base_to_imu_en_)
+                    RCLCPP_WARN(this->get_logger(), "localization.enable without extrinsic.base_to_imu: the initial pose is taken as the pose of '%s' (IMU)", body_frame.c_str());
+                vector<double> lp;
+                this->get_parameter_or<vector<double>>("localization.initial_pose", lp, vector<double>());
+                if (!lp.empty())
+                {
+                    if (lp.size() != 6) throw std::runtime_error("localization.initial_pose must be [x, y, z, roll, pitch, yaw_deg]");
+                    pending_R_ = (Eigen::AngleAxisd(lp[5] * d2r, V3D::UnitZ()) *
+                                  Eigen::AngleAxisd(lp[4] * d2r, V3D::UnitY()) *
+                                  Eigen::AngleAxisd(lp[3] * d2r, V3D::UnitX())).toRotationMatrix();
+                    pending_t_ = V3D(lp[0], lp[1], lp[2]);
+                    pose_pending_ = true;
+                    RCLCPP_INFO(this->get_logger(), "localization.initial_pose: [%.4f %.4f %.4f], rpy [%.4f %.4f %.4f] deg (applied after IMU initialization)",
+                                lp[0], lp[1], lp[2], lp[3], lp[4], lp[5]);
+                }
+                this->get_parameter_or<double>("localization.wait_motion_acc_tol", wait_acc_tol_, 0.1);
+                this->get_parameter_or<double>("localization.wait_motion_gyr_tol", wait_gyr_tol_, 0.1);
+                this->get_parameter_or<int>("localization.ref_scans", ref_scans_, 50);
+                this->get_parameter_or<int>("localization.ref_min_effective", ref_min_eff_, 100);
+            }
             RCLCPP_INFO(this->get_logger(), "initial state: pos [%.4f %.4f %.4f], rpy [%.3f %.3f %.3f] deg, rotate gravity: %s",
                         ip[0], ip[1], ip[2], irpy[0], irpy[1], irpy[2], rot_grav ? "true" : "false");
         }
@@ -1069,6 +1152,60 @@ public:
         pubOdomAftMapped_ = this->create_publisher<nav_msgs::msg::Odometry>("/Odometry", 20);
         pubPath_ = this->create_publisher<nav_msgs::msg::Path>("/path", 20);
         tf_broadcaster_ = std::make_unique<tf2_ros::TransformBroadcaster>(*this);
+        {
+            bool pub_static = false;
+            string base_frame, lidar_frame, scan_log;
+            this->get_parameter_or<bool>("extrinsic.publish_static_tf", pub_static, false);
+            this->get_parameter_or<string>("frames.base", base_frame, "base_link");
+            this->get_parameter_or<string>("frames.lidar", lidar_frame, "livox_frame");
+            this->get_parameter_or<string>("stats.scan_log_path", scan_log, "");
+            if (pub_static)
+            {
+                auto make_tf = [&](const string &parent, const string &child, const M3D &R, const V3D &t) {
+                    geometry_msgs::msg::TransformStamped tf;
+                    tf.header.stamp = this->get_clock()->now();
+                    tf.header.frame_id = parent;
+                    tf.child_frame_id = child;
+                    const Eigen::Quaterniond q(R);
+                    tf.transform.translation.x = t.x(); tf.transform.translation.y = t.y(); tf.transform.translation.z = t.z();
+                    tf.transform.rotation.x = q.x(); tf.transform.rotation.y = q.y(); tf.transform.rotation.z = q.z(); tf.transform.rotation.w = q.w();
+                    return tf;
+                };
+                vector<geometry_msgs::msg::TransformStamped> tfs;
+                // body（IMU）→ LiDAR：点は p_imu = R_L_I·p_lidar + T_L_I
+                tfs.push_back(make_tf(body_frame, lidar_frame, Lidar_R_wrt_IMU, Lidar_T_wrt_IMU));
+                if (base_to_imu_en_)
+                {
+                    // body（IMU）→ base_link = (base_link→IMU)⁻¹
+                    tfs.push_back(make_tf(body_frame, base_frame, R_base_imu_.transpose(), -R_base_imu_.transpose() * t_base_imu_));
+                }
+                else
+                {
+                    RCLCPP_WARN(this->get_logger(), "extrinsic.publish_static_tf without extrinsic.base_to_imu.enable: %s -> %s is not published", body_frame.c_str(), base_frame.c_str());
+                }
+                static_tf_broadcaster_ = std::make_unique<tf2_ros::StaticTransformBroadcaster>(*this);
+                static_tf_broadcaster_->sendTransform(tfs);
+                for (const auto &tf : tfs)
+                    RCLCPP_INFO(this->get_logger(), "static TF %s -> %s: [%.4f %.4f %.4f]", tf.header.frame_id.c_str(), tf.child_frame_id.c_str(),
+                                tf.transform.translation.x, tf.transform.translation.y, tf.transform.translation.z);
+            }
+            if (!scan_log.empty())
+            {
+                scan_log_.open(scan_log);
+                scan_log_ << "# t_from_first_scan[s] proc_ms points_undistort points_down effct_feat_num\n";
+                RCLCPP_INFO(this->get_logger(), "per-scan log: %s", scan_log.c_str());
+            }
+        }
+        if (loc_mode)
+        {
+            rclcpp::SubscriptionOptions main_opt;
+            main_opt.callback_group = cb_group_main_;   // timer_callback と同じ排他グループ（状態を書き換えるため）
+            sub_init_pose_ = this->create_subscription<geometry_msgs::msg::PoseWithCovarianceStamped>(
+                "/fast_lio/initial_pose", rclcpp::QoS(5),
+                std::bind(&LaserMappingNode::initial_pose_callback, this, std::placeholders::_1), main_opt);
+            pub_state_ = this->create_publisher<std_msgs::msg::String>("/fast_lio/state", rclcpp::QoS(1).transient_local());
+            set_state("IMU_INIT");
+        }
 
         //------------------------------------------------------------------------------------------------------
         auto period_ms = std::chrono::milliseconds(static_cast<int64_t>(1000.0 / 100.0));
@@ -1128,6 +1265,13 @@ private:
                 grav_checked_ = true;
                 grav_init_world = V3D(state_point.grav[0], state_point.grav[1], state_point.grav[2]);
                 grav_init_valid = true;
+                if (loc_mode)
+                {
+                    // 初期位置を待つ間は毎スキャンこの状態（IMU の初期化直後）に戻す
+                    x_base_ = kf.get_x();
+                    P_base_ = kf.get_P();
+                    set_state("WAITING_POSE");
+                }
                 const double err = gravityAlignmentErrorDeg(state_point.rot.toRotationMatrix(),
                                                             V3D(state_point.grav[0], state_point.grav[1], state_point.grav[2]),
                                                             p_imu->init_mean_acc());
@@ -1147,6 +1291,21 @@ private:
                         RCLCPP_WARN(this->get_logger(), "mount check: IMU roll %.3f / pitch %.3f deg differ from expected %.2f / %.2f by more than %.2f deg. "
                                     "Check the mounting, the posture of the robot and that it is standing still on level ground.",
                                     roll, pitch, mount_roll_ref_, mount_pitch_ref_, mount_tol_);
+                }
+            }
+            if (loc_mode && p_imu->init_done())
+            {
+                if (pose_pending_)
+                {
+                    apply_initial_pose();
+                    state_point = kf.get_x();
+                }
+                else if (!pose_applied_)
+                {
+                    check_wait_motion();
+                    kf.change_x(x_base_);
+                    kf.change_P(P_base_);
+                    return;
                 }
             }
             pos_lid = state_point.pos + state_point.rot * state_point.offset_T_L_I;
@@ -1243,6 +1402,10 @@ private:
             t5 = omp_get_wtime();
             stat_proc_num++; stat_proc_sum += t5 - t0; stat_proc_max = std::max(stat_proc_max, t5 - t0);
             stat_proc_ms.push_back(1000.0 * (t5 - t0));
+            if (scan_log_.is_open())
+                scan_log_ << std::fixed << std::setprecision(3) << Measures.lidar_beg_time - first_lidar_time << " " << 1000.0 * (t5 - t0) << " "
+                          << feats_undistort->points.size() << " " << feats_down_size << " " << effct_feat_num << "\n";
+            if (loc_mode && pose_applied_ && !ref_valid_) update_reference();
             
             /******* Publish points *******/
             if (path_en)                         publish_path(pubPath_);
@@ -1283,6 +1446,156 @@ private:
         }
     }
 
+    void set_state(const string &s)
+    {
+        if (!pub_state_ || s == state_str_) return;
+        state_str_ = s;
+        std_msgs::msg::String m;
+        m.data = s;
+        pub_state_->publish(m);
+        RCLCPP_INFO(this->get_logger(), "localization state: %s", s.c_str());
+    }
+
+    // /fast_lio/initial_pose：map 座標系での base_link の姿勢．次のスキャンで反映する
+    void initial_pose_callback(const geometry_msgs::msg::PoseWithCovarianceStamped::ConstSharedPtr msg)
+    {
+        if (!msg->header.frame_id.empty() && msg->header.frame_id != world_frame)
+        {
+            RCLCPP_WARN(this->get_logger(), "/fast_lio/initial_pose: frame '%s' is not '%s'; ignored", msg->header.frame_id.c_str(), world_frame.c_str());
+            return;
+        }
+        const auto &p = msg->pose.pose;
+        Eigen::Quaterniond q(p.orientation.w, p.orientation.x, p.orientation.y, p.orientation.z);
+        if (q.norm() < 1e-9)
+        {
+            RCLCPP_WARN(this->get_logger(), "/fast_lio/initial_pose: invalid quaternion; ignored");
+            return;
+        }
+        pending_R_ = q.normalized().toRotationMatrix();
+        pending_t_ = V3D(p.position.x, p.position.y, p.position.z);
+        pose_pending_ = true;
+        const V3D e = RotMtoEuler(pending_R_) * 180.0 / M_PI;
+        RCLCPP_INFO(this->get_logger(), "/fast_lio/initial_pose received: [%.4f %.4f %.4f], rpy [%.3f %.3f %.3f] deg",
+                    pending_t_.x(), pending_t_.y(), pending_t_.z(), e.x(), e.y(), e.z());
+    }
+
+    // 受け取った初期位置（base_link）を IMU の状態にする．
+    // 最初：IMU の初期化直後の状態から rot・pos を置き換え，vel = 0，grav = R_map_imu·rot0ᵀ·grav0，バイアスはそのまま，共分散は初期値．
+    // 2 回目以降（リセット）：grav とバイアスを基準値（無ければ初期化直後の値）に戻し，vel = 0，共分散は初期値．
+    void apply_initial_pose()
+    {
+        const M3D R_mi = pending_R_ * R_base_imu_;
+        const V3D p_mi = pending_R_ * t_base_imu_ + pending_t_;
+        const M3D R0 = x_base_.rot.toRotationMatrix();
+        const V3D g0(x_base_.grav[0], x_base_.grav[1], x_base_.grav[2]);
+        const bool reset = pose_applied_;
+        state_ikfom x = reset ? kf.get_x() : x_base_;
+        if (reset && ref_valid_)
+        {
+            x.grav = S2(ref_grav_);
+            x.bg = ref_bg_;
+            x.ba = ref_ba_;
+        }
+        else
+        {
+            x.grav = S2(gravityForNewPose(R_mi, R0, g0));
+            x.bg = x_base_.bg;
+            x.ba = x_base_.ba;
+        }
+        x.rot = Eigen::Quaterniond(R_mi);
+        x.pos = p_mi;
+        x.vel.setZero();
+        kf.change_x(x);
+        kf.change_P(P_base_);
+        pose_pending_ = false;
+        pose_applied_ = true;
+        ref_good_ = 0;
+        const V3D g(x.grav[0], x.grav[1], x.grav[2]);
+        const double err = gravityAlignmentErrorDeg(R_mi, g, p_imu->init_mean_acc());
+        RCLCPP_INFO(this->get_logger(), "initial pose applied (%s): IMU pos [%.4f %.4f %.4f]; gravity check %.3f deg (vs mean acc at IMU init)%s",
+                    reset ? (ref_valid_ ? "reset, gravity and bias from reference" : "reset, no reference yet") : "first",
+                    p_mi.x(), p_mi.y(), p_mi.z(), err,
+                    map_grav_valid_ ? (", vs map metadata gravity " + to_string_prec(vectorAngleDeg(g, map_grav_dir_)) + " deg").c_str() : "");
+        if (err > 0.5)
+            RCLCPP_ERROR(this->get_logger(), "initial pose: gravity check %.2f deg (> 0.5)", err);
+        if (!reset)
+            RCLCPP_INFO(this->get_logger(), "while waiting for the initial pose: motion warnings %ld, max |acc| deviation %.4f, max angular rate %.4f rad/s",
+                        wait_motion_count_, wait_acc_max_, wait_gyr_max_);
+        set_state("TRACKING");
+    }
+
+    static string to_string_prec(double v)
+    {
+        char b[32];
+        snprintf(b, sizeof(b), "%.3f", v);
+        return b;
+    }
+
+    // 初期位置を待つ間：IMU が動いていないか
+    void check_wait_motion()
+    {
+        const double g = p_imu->init_mean_acc().norm();
+        const V3D bg(x_base_.bg[0], x_base_.bg[1], x_base_.bg[2]);
+        double acc_dev = 0.0, gyr = 0.0;
+        for (const auto &m : Measures.imu)
+        {
+            const V3D a(m->linear_acceleration.x, m->linear_acceleration.y, m->linear_acceleration.z);
+            const V3D w(m->angular_velocity.x, m->angular_velocity.y, m->angular_velocity.z);
+            acc_dev = std::max(acc_dev, std::fabs(a.norm() / g - 1.0));
+            gyr = std::max(gyr, (w - bg).norm());
+        }
+        wait_acc_max_ = std::max(wait_acc_max_, acc_dev);
+        wait_gyr_max_ = std::max(wait_gyr_max_, gyr);
+        if (acc_dev > wait_acc_tol_ || gyr > wait_gyr_tol_)
+        {
+            wait_motion_count_++;
+            RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 1000,
+                                 "waiting for the initial pose, but the IMU detects motion: |acc| deviation %.3f (tol %.3f), angular rate %.3f rad/s (tol %.3f). "
+                                 "Keep the robot still until the initial pose is given.",
+                                 acc_dev, wait_acc_tol_, gyr, wait_gyr_tol_);
+        }
+    }
+
+    // 初期位置を与えた後，正常なスキャン（effct_feat_num >= ref_min_effective）が ref_scans 回続いたら重力とバイアスを基準値にする
+    void update_reference()
+    {
+        ref_good_ = (effct_feat_num >= ref_min_eff_) ? ref_good_ + 1 : 0;
+        if (ref_good_ < ref_scans_) return;
+        ref_grav_ = V3D(state_point.grav[0], state_point.grav[1], state_point.grav[2]);
+        ref_bg_ = state_point.bg;
+        ref_ba_ = state_point.ba;
+        ref_valid_ = true;
+        RCLCPP_INFO(this->get_logger(), "reference saved after %d scans: gravity dir [%.6f %.6f %.6f]%s, bg [%.5f %.5f %.5f], ba [%.4f %.4f %.4f]",
+                    ref_scans_, ref_grav_.normalized().x(), ref_grav_.normalized().y(), ref_grav_.normalized().z(),
+                    map_grav_valid_ ? (" (vs map metadata " + to_string_prec(vectorAngleDeg(ref_grav_, map_grav_dir_)) + " deg)").c_str() : "",
+                    ref_bg_.x(), ref_bg_.y(), ref_bg_.z(), ref_ba_.x(), ref_ba_.y(), ref_ba_.z());
+    }
+
+    // 地図の横のメタデータ（.yaml）から gravity_direction を読む
+    void load_map_gravity(const string &pcd)
+    {
+        const string y = pcd.substr(0, pcd.find_last_of('.')) + ".yaml";
+        std::ifstream f(y);
+        string line;
+        while (f && std::getline(f, line))
+        {
+            if (line.rfind("gravity_direction:", 0) != 0) continue;
+            const auto a = line.find('['), b = line.find(']');
+            if (a == string::npos || b == string::npos) break;
+            std::stringstream ss(line.substr(a + 1, b - a - 1));
+            double v[3]; char c;
+            if (ss >> v[0] >> c >> v[1] >> c >> v[2])
+            {
+                map_grav_dir_ = V3D(v[0], v[1], v[2]).normalized();
+                map_grav_valid_ = true;
+                RCLCPP_INFO(this->get_logger(), "map metadata %s: gravity_direction [%.6f %.6f %.6f]", y.c_str(), v[0], v[1], v[2]);
+            }
+            break;
+        }
+        if (!map_grav_valid_)
+            RCLCPP_WARN(this->get_logger(), "no gravity_direction in map metadata %s (gravity is not compared with the map)", y.c_str());
+    }
+
     // 事前地図を読み込み，間引いて ikd-tree を作る．地図の更新（追加・削除）は timer_callback で止める．
     void load_prior_map()
     {
@@ -1321,6 +1634,7 @@ private:
         }
         ikdtree.set_downsample_param(filter_size_map_min);
         ikdtree.Build(map->points);
+        load_map_gravity(path);
         RCLCPP_INFO(this->get_logger(), "localization: prior map '%s': %zu points, voxel %.2f m -> %zu points in ikd-tree (world frame '%s')",
                     path.c_str(), raw->size(), voxel, map->size(), world_frame.c_str());
     }
@@ -1361,6 +1675,28 @@ private:
     rclcpp::Subscription<livox_ros_driver2::msg::CustomMsg>::SharedPtr sub_pcl_livox_;
 
     std::unique_ptr<tf2_ros::TransformBroadcaster> tf_broadcaster_;
+    std::unique_ptr<tf2_ros::StaticTransformBroadcaster> static_tf_broadcaster_;
+    rclcpp::Subscription<geometry_msgs::msg::PoseWithCovarianceStamped>::SharedPtr sub_init_pose_;
+    rclcpp::Publisher<std_msgs::msg::String>::SharedPtr pub_state_;
+    string state_str_;
+    std::ofstream scan_log_;
+
+    // base_link→IMU と，事前地図での初期位置
+    bool base_to_imu_en_ = false;
+    M3D  R_base_imu_ = Eye3d;
+    V3D  t_base_imu_ = Zero3d;
+    bool pose_pending_ = false, pose_applied_ = false;
+    M3D  pending_R_ = Eye3d;
+    V3D  pending_t_ = Zero3d;
+    state_ikfom x_base_;                                          // IMU の初期化直後の状態
+    esekfom::esekf<state_ikfom, 12, input_ikfom>::cov P_base_;   // その共分散（初期値）
+    double wait_acc_tol_ = 0.1, wait_gyr_tol_ = 0.1, wait_acc_max_ = 0.0, wait_gyr_max_ = 0.0;
+    long wait_motion_count_ = 0;
+    int  ref_scans_ = 50, ref_min_eff_ = 100, ref_good_ = 0;
+    bool ref_valid_ = false;
+    V3D  ref_grav_ = Zero3d, ref_bg_ = Zero3d, ref_ba_ = Zero3d;
+    bool map_grav_valid_ = false;
+    V3D  map_grav_dir_ = Zero3d;
     rclcpp::TimerBase::SharedPtr timer_;
     rclcpp::TimerBase::SharedPtr map_pub_timer_;
     rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr map_save_srv_;

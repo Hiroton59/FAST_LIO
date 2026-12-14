@@ -12,9 +12,12 @@ B=/home/hurolab/slam_ws/src/guidedog_localization/bag/20261202
 python3 $HERE/make_map_meta.py $B/1/raw_1202_2012 $B/1/map.yaml
 python3 $HERE/clean_map.py $B/1/map.pcd $B/1/map_clean.pcd
 $IP/loc/run_loc.sh $OUT sep 1.0 -1.45 -0.05 -2.988
-# bag 2 の正しい姿勢 base_link (-1.45, -0.05, yaw -2.988 rad) に base_link→IMU を掛けた map→IMU
+# bag 2 の正しい姿勢 base_link (-1.45, -0.05, yaw -2.988 rad)．roll・pitch は 0
+# 段階 1 のときは mapping.init_pos・init_rpy_deg に map→IMU (-1.7421, -0.1188, 0.0545)，(0, 15, -171.1998)° を入れていた．
+# 段階 2 から地図固定モードでは mapping.init_pos を使えないので，同じ姿勢を localization.initial_pose と base_to_imu で与える．
 for V in 0.5 0.0; do
-  BAG=$B/2/raw_1202_2015 $IP/run_one.sh $OUT loc_v$V "[-1.7421,-0.1188,0.0545]" "[0.0,15.0,-171.1998]" true 1.0 \
+  BAG=$B/2/raw_1202_2015 $IP/run_one.sh $OUT loc_v$V "[0.0,0.0,0.0]" "[0.0,0.0,0.0]" true 1.0 \
+    -p extrinsic.base_to_imu.enable:=true -p "localization.initial_pose:=[-1.45,-0.05,0.0,0.0,0.0,-171.19977508606127]" \
     -p localization.enable:=true -p localization.prior_map_path:=$B/1/map_clean.pcd -p localization.map_voxel:=$V \
     -p pcd_save.pcd_save_en:=true -p publish.map_en:=true     # 後の 2 つは強制的に無効になること（WARN）を見るため
   grep -E "frames|forced|prior map" $OUT/loc_v$V.fastlio.log | sed 's/.*\]: //'
