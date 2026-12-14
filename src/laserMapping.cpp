@@ -666,11 +666,14 @@ void publish_map(rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pub
 void save_to_pcd()
 {
     pcl::PCDWriter pcd_writer;
-    // pcd_save.level_with_gravity：IMU の初期化直後の重力を -z に重ねる最小の回転で，原点のまわりに地図を回す
+    // pcd_save.level_with_gravity：保存する時点（走行の終わり）のフィルタの重力（grav の状態量．加速度のバイアスと
+    // 切り分けた値）を -z に重ねる最小の回転で，原点のまわりに地図を回す．
+    // IMU の初期化直後の重力（静止中の加速度の平均）はバイアスと傾きを区別できず，床・天井と 0.37° 食い違った（段階 3）
+    const V3D g_end(state_point.grav[0], state_point.grav[1], state_point.grav[2]);
     const bool level = pcd_level_with_gravity && grav_init_valid;
     if (pcd_level_with_gravity && !grav_init_valid)
         std::cerr << "[WARN] pcd_save.level_with_gravity: gravity is not initialized; the map is saved without leveling" << std::endl;
-    const M3D Rl = level ? levelingRotation(grav_init_world) : Eye3d;
+    const M3D Rl = level ? levelingRotation(g_end) : Eye3d;
     if (level)
     {
         PointCloudXYZI out;
@@ -689,22 +692,30 @@ void save_to_pcd()
     std::ofstream f(meta);
     if (!f) return;
     auto vec = [](const V3D &v) { char b[128]; snprintf(b, sizeof(b), "[%.9f, %.9f, %.9f]", v.x(), v.y(), v.z()); return string(b); };
-    const V3D g_end(state_point.grav[0], state_point.grav[1], state_point.grav[2]);
     const time_t now = time(nullptr);
     char tbuf[64]; strftime(tbuf, sizeof(tbuf), "%Y-%m-%dT%H:%M:%S%z", localtime(&now));
     f << "# 地図のメタデータ（FAST-LIO の map_save が出力）\n";
     f << "frame: " << world_frame << (level ? "   # leveled: 下の leveling_R を掛けた座標系" : "") << "\n";
     f << "# 重力の向き（この座標系での単位ベクトル，下向き）．IMU の初期化直後（静止中の加速度の平均）の値\n";
-    f << "gravity_direction: " << (grav_init_valid ? vec(Rl * grav_init_world.normalized()) : string("null")) << "\n";
     if (level)
     {
-        f << "# pcd_save.level_with_gravity：重力（水平にする前 " << vec(grav_init_world.normalized()) << "）を -z に重ねる回転を掛けた\n";
+        f << "# 走行の終わりのフィルタの重力（grav の状態量）で水平にした\n";
+        f << "gravity_direction: " << vec(Rl * g_end.normalized()) << "\n";
+        f << "gravity_direction_init: " << vec(Rl * grav_init_world.normalized()) << "   # IMU の初期化直後（静止中の加速度の平均），水平にした座標系\n";
+        f << "# pcd_save.level_with_gravity：走行の終わりの重力（水平にする前 " << vec(g_end.normalized()) << "）を -z に重ねる回転を掛けた\n";
         f << "leveling_R: [" << vec(Rl.row(0).transpose()) << ", " << vec(Rl.row(1).transpose()) << ", " << vec(Rl.row(2).transpose()) << "]\n";
         f << "leveling_rotation_deg: " << Eigen::AngleAxisd(Rl).angle() * 180.0 / M_PI << "\n";
     }
+    else
+    {
+        f << "gravity_direction: " << (grav_init_valid ? vec(grav_init_world.normalized()) : string("null")) << "\n";
+    }
     f << "# 参考：保存した時点のフィルタの重力の推定（走行中に加速度のバイアスとともに動く）\n";
     f << "gravity_direction_at_save: " << vec(Rl * g_end.normalized()) << "\n";
-    f << "gravity_source: \"FAST-LIO IMU initialization (static mean acceleration)\"\n";
+    f << "accel_bias_mapping_end: " << vec(V3D(state_point.ba[0], state_point.ba[1], state_point.ba[2])) << "   # 走行の終わりの加速度のバイアス [m/s²]（IMU 座標系）\n";
+    f << "gyro_bias_mapping_end: " << vec(V3D(state_point.bg[0], state_point.bg[1], state_point.bg[2])) << "\n";
+    f << "gravity_source: " << (level ? "\"FAST-LIO grav state at the end of mapping (separated from the accelerometer bias)\""
+                                      : "\"FAST-LIO IMU initialization (static mean acceleration)\"") << "\n";
     f << "init_pos: " << vec(p_imu->init_pos) << "\n";
     const V3D rpy = p_imu->init_rot.eulerAngles(2, 1, 0).reverse() * 180.0 / M_PI;
     f << "init_rpy_deg: " << vec(rpy) << "\n";

@@ -1,6 +1,9 @@
 """地図を重力で水平にする．地図の横の .yaml の gravity_direction を −z に重ねる最小の回転で，原点のまわりに点を回す
 （原点は動かさない．回転軸は水平なので yaw の向きは変わらない）．元の地図は上書きしない．
-使い方: python3 level_map.py 入力.pcd 出力.pcd
+使い方: python3 level_map.py 入力.pcd 出力.pcd [--gravity gx gy gz] [--ba bx by bz] [--source 説明]
+  --gravity：入力の .yaml の gravity_direction の代わりに使う重力の向き（入力の地図の座標系）．
+             地図作成の走行の終わりに FAST-LIO が推定した grav（バイアスと切り分けた値）を入れる（map_level2）．
+  --ba：地図作成の走行の終わりの加速度のバイアス（IMU 座標系）．メタデータに書く（自己位置推定のバイアスと比べるため）．
 出力の横に .yaml（gravity_direction [0, 0, -1]，掛けた回転，入力のメタデータ）を書く．
 """
 import sys, os, datetime, numpy as np
@@ -26,10 +29,16 @@ def leveling_rotation(g):
 
 
 if __name__ == '__main__':
-    src, dst = sys.argv[1], sys.argv[2]
+    import argparse
+    ap = argparse.ArgumentParser()
+    ap.add_argument('src'); ap.add_argument('dst')
+    ap.add_argument('--gravity', type=float, nargs=3); ap.add_argument('--ba', type=float, nargs=3)
+    ap.add_argument('--source', default='')
+    a = ap.parse_args()
+    src, dst = a.src, a.dst
     assert os.path.abspath(src) != os.path.abspath(dst), '元の地図は上書きしない'
     sy, dy = os.path.splitext(src)[0] + '.yaml', os.path.splitext(dst)[0] + '.yaml'
-    g = read_gravity(sy)
+    g = np.array(a.gravity) if a.gravity else read_gravity(sy)
     Rl = leveling_rotation(g)
     x = read_pcd(src)
     write_pcd(dst, (Rl @ x.T).T)
@@ -41,6 +50,10 @@ if __name__ == '__main__':
         f.write('frame: map\n')
         f.write('gravity_direction: [0.000000000, 0.000000000, -1.000000000]\n')
         f.write(f'leveling: {{rotation_deg: {ang:.6f}, R: {np.round(Rl, 9).tolist()}, source: "{src}"}}\n')
+        f.write(f'gravity_before_leveling: {np.round(g / np.linalg.norm(g), 9).tolist()}   # '
+                + ('--gravity で与えた値．' + a.source if a.gravity else '入力の .yaml の gravity_direction') + '\n')
+        if a.ba:
+            f.write(f'accel_bias_mapping_end: {list(a.ba)}   # 地図作成の走行の終わりの加速度のバイアス [m/s²]（IMU 座標系）\n')
         f.write(f'created: "{datetime.datetime.now().astimezone().isoformat(timespec="seconds")}"\n')
         f.write('# 以下は入力のメタデータ\n')
         for line in open(sy):

@@ -27,5 +27,6 @@ kill -INT $R3; wait $R3
 sleep 2
 for p in $(pgrep -x fastlio_mapping) $(pgrep -x localization_no); do kill -9 $p 2>/dev/null; echo "killed leftover $p"; done
 for p in $(pgrep -x ros2); do grep -q "bag.play" /proc/$p/cmdline 2>/dev/null && kill -9 $p && echo "killed leftover $p"; done
+cp $HERE/../../Log/mat_pre.txt $OUT/${NAME}_mat_pre.txt 2>/dev/null   # 毎スキャンの状態（bg，ba，grav など）
 tail -1 $NAME.rec.log; tail -1 $NAME.rec3.log
 grep -E "初期位置合わせ(成功|失敗)|roll・pitch|FAST-LIO に初期位置|initial pose applied|while waiting|reference saved|static TF|waiting for the initial pose, but" $NAME.log | sed 's/.*\]: //'
