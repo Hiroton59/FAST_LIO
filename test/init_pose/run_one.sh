@@ -7,7 +7,8 @@
 # FAST-LIO が毎スキャン書く Log/mat_pre.txt（外部パラメータ，重力など）を 名前_mat_pre.txt に写す．
 HERE=$(cd $(dirname $0); pwd)
 OUT=$1; NAME=$2; POS=$3; RPY=$4; RG=$5; RATE=${6:-0.5}
-if [ $# -ge 6 ]; then shift 6; else set --; fi; EXTRA=("$@")
+# 環境変数 PRE_ARGS の -p 引数を追加の引数の前に入れる（後に書いた -p が優先される）
+if [ $# -ge 6 ]; then shift 6; else set --; fi; EXTRA=($PRE_ARGS "$@")
 BAG=${BAG:-/home/hurolab/slam_ws/src/guidedog_localization/bag/20261202/1/raw_1202_2012}
 source /opt/ros/humble/setup.bash; source /home/hurolab/slam_ws/install/setup.bash
 export ROS_DOMAIN_ID=${ROS_DOMAIN_ID:-77} ROS_LOCALHOST_ONLY=1
